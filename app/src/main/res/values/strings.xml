@@ -1,4 +1,4 @@
 <resources>
     <string name="app_name">相册WebDAV</string>
-    <string name="app_description">把 ColorOS 相册的照片同步到自己的 WebDAV 服务器上，适配 ColorOS 相册17.24.84及以上版本</string>
+    <string name="app_description">把ColorOS OPPO/OnePlus 相册的照片同步到自己的 WebDAV 服务器上，适配 ColorOS 相册17.24.84及以上版本</string>
 </resources>
