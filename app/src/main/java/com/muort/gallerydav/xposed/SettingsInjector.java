@@ -1,0 +1,880 @@
+package com.muort.gallerydav.xposed;
+
+import android.app.Dialog;
+import android.content.Context;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
+import android.util.AttributeSet;
+import android.util.DisplayMetrics;
+import android.util.Log;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import com.muort.gallerydav.Prefs;
+import com.muort.gallerydav.sync.Diag;
+import com.muort.gallerydav.sync.SyncDaemon;
+import com.muort.gallerydav.sync.WebDavClient;
+
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.function.Consumer;
+
+import io.github.libxposed.api.XposedInterface;
+import io.github.libxposed.api.XposedModule;
+
+/**
+ * 把「WebDAV 同步」整块配置注入相册自己的设置页。
+ *
+ * 视觉约定：
+ * - 列表项用相册自带的两行样式（标题在上、当前值在下），优先 COUIPreference，
+ *   拿不到就退回 androidx.preference.Preference，两者都是 title + summary 布局；
+ * - 输入弹窗完全自绘（不用 AlertDialog），宽度按屏宽自适应，不会溢出屏幕；
+ * - 每次交互结束清一次 RecyclerView 的选中/按下态，避免上一项一直灰着。
+ */
+final class SettingsInjector {
+
+    private static final String FRAGMENT =
+            "com.oplus.gallery.settingpage.SettingsActivity$SettingFragment";
+
+    private static final String CAT_KEY = "gdav_category";
+    private static final String K_URL = "gdav_url";
+    private static final String K_USER = "gdav_user";
+    private static final String K_PASS = "gdav_pass";
+    private static final String K_ROOT = "gdav_root";
+    private static final String K_WIFI = "gdav_wifi";
+    private static final String K_CHARGE = "gdav_charge";
+    private static final String K_VIDEO = "gdav_video";
+    private static final String K_AUTO = "gdav_auto";
+    private static final String K_SYNC = "gdav_sync_now";
+    private static final String K_PROBE = "gdav_probe";
+    private static final String K_STATUS = "gdav_status";
+
+    /** 两行式（标题 + 值）优先，右侧带值的 COUIMenuPreference 一律不用，避免长 URL 撑破屏幕。 */
+    private static final String[] ROW_CLASSES = {
+            "com.coui.appcompat.preference.COUIPreference",
+            "androidx.preference.Preference"
+    };
+
+    private static volatile Class<?> clsPref;
+    private static volatile Class<?> clsGroup;
+    private static volatile Class<?> clsClickListener;
+    private static volatile String usedRowClass = "";
+
+    /** 「上次同步」那一行，配合同步线程做实时刷新。 */
+    private static volatile Object statusPref;
+    private static volatile Context tickCtx;
+    private static volatile String lastShown = "";
+    private static final Handler TICKER_HANDLER = new Handler(Looper.getMainLooper());
+    private static final Runnable TICKER = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                updateStatusLine();
+            } catch (Throwable ignored) {
+            }
+            TICKER_HANDLER.postDelayed(this, 1000);
+        }
+    };
+
+    private SettingsInjector() {
+    }
+
+    static int install(XposedModule module, ClassLoader cl) {
+        Class<?> frag;
+        try {
+            frag = Class.forName(FRAGMENT, false, cl);
+        } catch (Throwable t) {
+            Log.w(GalleryDavEntry.TAG, "相册设置 Fragment 不存在: " + FRAGMENT);
+            return 0;
+        }
+
+        int hooked = 0;
+        for (Method m : frag.getDeclaredMethods()) {
+            if ("onCreatePreferences".equals(m.getName()) && m.getParameterCount() == 2) {
+                try {
+                    m.setAccessible(true);
+                    module.hook(m)
+                            .setId("gd_settings_create")
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                Object r = chain.proceed();
+                                try {
+                                    inject(chain.getThisObject());
+                                } catch (Throwable t) {
+                                    Log.e(GalleryDavEntry.TAG, "注入设置页失败", t);
+                                }
+                                return r;
+                            });
+                    hooked++;
+                } catch (Throwable t) {
+                    Log.e(GalleryDavEntry.TAG, "onCreatePreferences hook 失败", t);
+                }
+            } else if ("onResume".equals(m.getName()) && m.getParameterCount() == 0) {
+                try {
+                    m.setAccessible(true);
+                    module.hook(m)
+                            .setId("gd_settings_resume")
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                Object r = chain.proceed();
+                                try {
+                                    refreshStatus(chain.getThisObject());
+                                    startTicker();
+                                } catch (Throwable ignored) {
+                                }
+                                return r;
+                            });
+                    hooked++;
+                } catch (Throwable t) {
+                    Log.e(GalleryDavEntry.TAG, "onResume hook 失败", t);
+                }
+            } else if ("onPause".equals(m.getName()) && m.getParameterCount() == 0) {
+                try {
+                    m.setAccessible(true);
+                    module.hook(m)
+                            .setId("gd_settings_pause")
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                stopTicker();
+                                return chain.proceed();
+                            });
+                    hooked++;
+                } catch (Throwable t) {
+                    Log.e(GalleryDavEntry.TAG, "onPause hook 失败", t);
+                }
+            }
+        }
+        Log.i(GalleryDavEntry.TAG, "设置页 hook 数: " + hooked);
+        return hooked;
+    }
+
+    // ======================= 注入 =======================
+
+    private static void inject(Object fragment) throws Exception {
+        if (fragment == null) {
+            return;
+        }
+        Object screen = screenOf(fragment);
+        if (screen == null) {
+            return;
+        }
+        Object ctxObj = fragment.getClass().getMethod("getContext").invoke(fragment);
+        if (!(ctxObj instanceof Context)) {
+            return;
+        }
+        final Context ctx = (Context) ctxObj;
+
+        ensureClasses(fragment.getClass().getClassLoader());
+        if (find(screen, CAT_KEY) != null) {
+            return;
+        }
+
+        final Cfg cfg = Cfg.load(ctx);
+
+        Object cat = category(ctx);
+        if (cat == null) {
+            return;
+        }
+        title(cat, "WebDAV 同步");
+        key(cat, CAT_KEY);
+
+        // --- 服务器地址 ---
+        final Object pUrl = row(ctx);
+        title(pUrl, "服务器地址");
+        key(pUrl, K_URL);
+        summary(pUrl, cfg.url.isEmpty() ? "未设置，点此填写" : cfg.url);
+        click(ctx, pUrl, () -> askText(ctx, "WebDAV 地址", "https://dav.example.com/dav",
+                cfg.url, v -> {
+                    cfg.url = v;
+                    cfg.save(ctx);
+                    summary(pUrl, v.isEmpty() ? "未设置，点此填写" : v);
+                }));
+
+        // --- 账号 ---
+        final Object pUser = row(ctx);
+        title(pUser, "账号");
+        key(pUser, K_USER);
+        summary(pUser, cfg.user.isEmpty() ? "未设置" : cfg.user);
+        click(ctx, pUser, () -> askText(ctx, "WebDAV 账号", "用户名", cfg.user, v -> {
+            cfg.user = v;
+            cfg.save(ctx);
+            summary(pUser, v.isEmpty() ? "未设置" : v);
+        }));
+
+        // --- 密码 ---
+        final Object pPass = row(ctx);
+        title(pPass, "密码");
+        key(pPass, K_PASS);
+        summary(pPass, cfg.pass.isEmpty() ? "未设置" : "已设置");
+        click(ctx, pPass, () -> askText(ctx, "WebDAV 密码", "密码", cfg.pass, v -> {
+            cfg.pass = v;
+            cfg.save(ctx);
+            summary(pPass, v.isEmpty() ? "未设置" : "已设置");
+        }, true));
+
+        // --- 远端根目录 ---
+        final Object pRoot = row(ctx);
+        title(pRoot, "远端根目录");
+        key(pRoot, K_ROOT);
+        summary(pRoot, cfg.root);
+        click(ctx, pRoot, () -> askText(ctx, "远端根目录", "/GalleryDav", cfg.root, v -> {
+            cfg.root = v == null || v.trim().isEmpty() ? "/GalleryDav" : v.trim();
+            cfg.save(ctx);
+            summary(pRoot, cfg.root);
+        }));
+
+        // --- 开关项 ---
+        final Object pWifi = row(ctx);
+        title(pWifi, "仅 Wi-Fi 上传");
+        key(pWifi, K_WIFI);
+        summary(pWifi, cfg.wifi ? "开" : "关");
+        click(ctx, pWifi, () -> {
+            cfg.wifi = !cfg.wifi;
+            cfg.save(ctx);
+            summary(pWifi, cfg.wifi ? "开" : "关");
+        });
+
+        final Object pCharge = row(ctx);
+        title(pCharge, "仅充电时后台同步");
+        key(pCharge, K_CHARGE);
+        summary(pCharge, cfg.charge ? "开" : "关");
+        click(ctx, pCharge, () -> {
+            cfg.charge = !cfg.charge;
+            cfg.save(ctx);
+            summary(pCharge, cfg.charge ? "开" : "关");
+        });
+
+        final Object pVideo = row(ctx);
+        title(pVideo, "包含视频");
+        key(pVideo, K_VIDEO);
+        summary(pVideo, cfg.videos ? "开" : "关");
+        click(ctx, pVideo, () -> {
+            cfg.videos = !cfg.videos;
+            cfg.save(ctx);
+            summary(pVideo, cfg.videos ? "开" : "关");
+        });
+
+        final Object pAuto = row(ctx);
+        title(pAuto, "自动同步");
+        key(pAuto, K_AUTO);
+        summary(pAuto, cfg.enabled ? "开" : "关");
+        click(ctx, pAuto, () -> {
+            cfg.enabled = !cfg.enabled;
+            cfg.save(ctx);
+            summary(pAuto, cfg.enabled ? "开" : "关");
+            toast(ctx, cfg.enabled ? "自动同步已开启" : "自动同步已关闭");
+        });
+
+        // --- 操作项 ---
+        final Object pSync = row(ctx);
+        title(pSync, "立即同步");
+        key(pSync, K_SYNC);
+        summary(pSync, "点此执行一次");
+        click(ctx, pSync, () -> {
+            if (cfg.url.isEmpty()) {
+                toast(ctx, "请先填写 WebDAV 地址");
+                return;
+            }
+            if (SyncDaemon.isRunning()) {
+                toast(ctx, "同步正在进行中");
+                return;
+            }
+            SyncDaemon.trigger(ctx, true);
+            toast(ctx, "已开始同步，完成后会提示");
+            startTicker();
+        });
+
+        final Object pProbe = row(ctx);
+        title(pProbe, "测试连接");
+        key(pProbe, K_PROBE);
+        summary(pProbe, "点此校验地址与账号");
+        click(ctx, pProbe, () -> {
+            if (cfg.url.isEmpty()) {
+                toast(ctx, "请先填写 WebDAV 地址");
+                return;
+            }
+            toast(ctx, "正在连接…");
+            final String url = cfg.url;
+            final String user = cfg.user;
+            final String pass = cfg.pass;
+            new Thread(() -> {
+                String result;
+                try {
+                    WebDavClient client = new WebDavClient(url, user, pass);
+                    int code = client.probe();
+                    result = "连接成功（HTTP " + code + "）";
+                } catch (Throwable t) {
+                    result = "连接失败：" + t.getClass().getSimpleName()
+                            + (t.getMessage() == null ? "" : " " + t.getMessage());
+                }
+                final String r = result;
+                new Handler(Looper.getMainLooper()).post(() -> {
+                    summary(pProbe, r);
+                    toast(ctx, r);
+                });
+            }, "gdav-probe").start();
+        });
+
+        final Object pStatus = row(ctx);
+        title(pStatus, "上次同步");
+        key(pStatus, K_STATUS);
+        summary(pStatus, cfg.status.isEmpty() ? "尚未运行" : cfg.status);
+        click(ctx, pStatus, () -> {
+            String prog = SyncDaemon.progress();
+            String s = prog.isEmpty() ? Prefs.lastResult(ctx) : prog;
+            summary(pStatus, s.isEmpty() ? "尚未运行" : s);
+        });
+        statusPref = pStatus;
+        tickCtx = ctx;
+        lastShown = "";
+
+        // --- 组装 ---
+        // 注意顺序：COUI 的分组必须先 attach 到页面，再往里塞子项，
+        // 反过来（先塞子项再挂分组）会直接抛异常，整块就消失了。
+        Object[] rows = {pUrl, pUser, pPass, pRoot, pWifi, pCharge, pVideo, pAuto, pSync, pProbe, pStatus};
+
+        // 位置：插到「浏览」分组之前，也就是「同步与传输」后面，比挂在页面最底部合理。
+        int at = indexOfTitled(screen, "浏览");
+        // 页面末尾常挂无标题的空白占位项（给列表底部留白），排在它后面会多出一大块空白，
+        // 所以追加到底部时先把这些占位项摘走，插完再挂回去。
+        java.util.List<Object> tail = new java.util.ArrayList<>();
+        if (at < 0) {
+            at = preferenceCount(screen);
+            for (int i = at - 1; i >= 0; i--) {
+                Object p = preferenceAt(screen, i);
+                if (p == null) {
+                    break;
+                }
+                if (str(p, "getKey").startsWith("gdav_") || !str(p, "getTitle").isEmpty()
+                        || !str(p, "getSummary").isEmpty()) {
+                    break;
+                }
+                tail.add(0, p);
+                at = i;
+            }
+            for (Object p : tail) {
+                remove(screen, p);
+            }
+        }
+
+        try {
+            insertAt(screen, cat, at);
+        } catch (Throwable t) {
+            Diag.log(ctx, "insert-err", "插入失败，退回追加：" + t);
+        }
+        if (find(screen, CAT_KEY) == null) {
+            add(screen, cat);
+        }
+        for (Object p : tail) {
+            add(screen, p);
+        }
+        for (Object p : rows) {
+            try {
+                add(cat, p);
+            } catch (Throwable t) {
+                Diag.log(ctx, "row-err", "挂子项失败：" + t);
+            }
+        }
+        Diag.log(ctx, "prefs", "insertAt=" + at + " tail=" + tail.size() + "\n" + treeDump(screen));
+        startTicker();
+        Log.i(GalleryDavEntry.TAG, "已注入 WebDAV 配置（11 项，样式=" + usedRowClass
+                + "，位置=" + at + "，尾部占位=" + tail.size() + "）");
+    }
+
+    // ======================= 「上次同步」实时刷新 =======================
+
+    /** 每秒刷一次「上次同步」，同步进行中会持续显示 done/total。 */
+    private static void startTicker() {
+        if (statusPref == null) {
+            return;
+        }
+        TICKER_HANDLER.removeCallbacks(TICKER);
+        TICKER_HANDLER.post(TICKER);
+    }
+
+    private static void stopTicker() {
+        TICKER_HANDLER.removeCallbacks(TICKER);
+    }
+
+    private static void updateStatusLine() {
+        Object p = statusPref;
+        Context c = tickCtx;
+        if (p == null || c == null) {
+            return;
+        }
+        String prog = SyncDaemon.progress();
+        String text;
+        if (!prog.isEmpty()) {
+            text = prog;
+        } else {
+            String r = Prefs.lastResult(c);
+            text = r.isEmpty() ? "尚未运行" : r;
+        }
+        if (text.equals(lastShown)) {
+            return;
+        }
+        lastShown = text;
+        summary(p, text);
+    }
+
+    private static void refreshStatus(Object fragment) throws Exception {
+        Object screen = screenOf(fragment);
+        if (screen == null) {
+            return;
+        }
+        Object ctxObj = fragment.getClass().getMethod("getContext").invoke(fragment);
+        if (ctxObj instanceof Context) {
+            clearSelection((Context) ctxObj);
+        }
+        Object p = find(screen, K_STATUS);
+        if (p == null) {
+            return;
+        }
+        if (!(ctxObj instanceof Context)) {
+            return;
+        }
+        String prog = SyncDaemon.progress();
+        String s = prog.isEmpty() ? Prefs.lastResult((Context) ctxObj) : prog;
+        if (!s.isEmpty()) {
+            summary(p, s);
+        }
+    }
+
+    // ======================= 构造设置项（两行式） =======================
+
+    private static Object row(Context ctx) {
+        for (String cn : ROW_CLASSES) {
+            Object o = tryNew(cn, ctx);
+            if (o != null) {
+                if (usedRowClass.isEmpty()) {
+                    usedRowClass = cn;
+                }
+                return o;
+            }
+        }
+        return null;
+    }
+
+    private static Object category(Context ctx) {
+        Object o = tryNew("com.coui.appcompat.preference.COUIPreferenceCategory", ctx);
+        if (o != null) {
+            return o;
+        }
+        return tryNew("androidx.preference.PreferenceCategory", ctx);
+    }
+
+    private static Object tryNew(String className, Context ctx) {
+        try {
+            Class<?> c = Class.forName(className, false, ctx.getClassLoader());
+            try {
+                return c.getConstructor(Context.class).newInstance(ctx);
+            } catch (NoSuchMethodException ignored) {
+            }
+            try {
+                return c.getConstructor(Context.class, AttributeSet.class).newInstance(ctx, null);
+            } catch (NoSuchMethodException ignored) {
+            }
+            return c.getConstructor(Context.class, AttributeSet.class, int.class)
+                    .newInstance(ctx, null, 0);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    // ======================= 反射小工具 =======================
+
+    private static void ensureClasses(ClassLoader cl) throws Exception {
+        if (clsPref != null) {
+            return;
+        }
+        clsPref = Class.forName("androidx.preference.Preference", false, cl);
+        clsGroup = Class.forName("androidx.preference.PreferenceGroup", false, cl);
+        clsClickListener = Class.forName("androidx.preference.Preference$OnPreferenceClickListener", false, cl);
+    }
+
+    private static Object screenOf(Object fragment) throws Exception {
+        Class<?> fcc = Class.forName("androidx.preference.PreferenceFragmentCompat",
+                false, fragment.getClass().getClassLoader());
+        return fcc.getMethod("getPreferenceScreen").invoke(fragment);
+    }
+
+    private static void add(Object group, Object pref) throws Exception {
+        if (group == null || pref == null) {
+            return;
+        }
+        clsGroup.getMethod("addPreference", clsPref).invoke(group, pref);
+    }
+
+    private static Object find(Object screen, String key) {
+        try {
+            return clsGroup.getMethod("findPreference", CharSequence.class).invoke(screen, key);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static int preferenceCount(Object group) {
+        try {
+            return (Integer) clsGroup.getMethod("getPreferenceCount").invoke(group);
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    private static Object preferenceAt(Object group, int index) {
+        try {
+            return clsGroup.getMethod("getPreference", int.class).invoke(group, index);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static void remove(Object group, Object pref) {
+        try {
+            clsGroup.getMethod("removePreference", clsPref).invoke(group, pref);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 找标题等于 title 的那一项（分组标题），找不到返回 -1。 */
+    private static int indexOfTitled(Object screen, String title) {
+        int n = preferenceCount(screen);
+        for (int i = 0; i < n; i++) {
+            Object p = preferenceAt(screen, i);
+            if (p != null && title.equals(str(p, "getTitle").trim())) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * 插到指定位置。
+     *
+     * PreferenceGroup 只有 addPreference，而相册这些分组都带显式 order，
+     * 直接 add 只会排到末尾（COUI 会按 order 排），所以这里把整层重新挂一遍，
+     * 顺便把 order 重新编号成 0..n-1，确保插入位置在任何排序策略下都成立。
+     */
+    private static void insertAt(Object screen, Object pref, int index) throws Exception {
+        int n = preferenceCount(screen);
+        java.util.List<Object> all = new java.util.ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            Object p = preferenceAt(screen, i);
+            if (p != null) {
+                all.add(p);
+            }
+        }
+        int at = Math.max(0, Math.min(index, all.size()));
+        all.add(at, pref);
+        for (Object p : all) {
+            remove(screen, p);
+        }
+        for (int i = 0; i < all.size(); i++) {
+            Object p = all.get(i);
+            setOrder(p, i);
+            // 单个失败不能让整块列表丢掉，逐项兜住
+            try {
+                add(screen, p);
+            } catch (Throwable t) {
+                Log.e(GalleryDavEntry.TAG, "重新挂载设置项失败", t);
+            }
+        }
+    }
+
+    private static void setOrder(Object pref, int order) {
+        try {
+            pref.getClass().getMethod("setOrder", int.class).invoke(pref, order);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 反射读 Preference 的字符串型属性，读不到就给空串。 */
+    private static String str(Object pref, String method) {
+        if (pref == null) {
+            return "";
+        }
+        try {
+            Object v = pref.getClass().getMethod(method).invoke(pref);
+            return v == null ? "" : String.valueOf(v);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** 把整棵 Preference 列表打出来，用于核对注入位置与相册自带的间隔项。 */
+    private static String treeDump(Object screen) {
+        StringBuilder sb = new StringBuilder("screen:");
+        int n = preferenceCount(screen);
+        for (int i = 0; i < n; i++) {
+            Object p = preferenceAt(screen, i);
+            if (p == null) {
+                continue;
+            }
+            sb.append('\n').append(i).append(' ')
+                    .append(p.getClass().getName())
+                    .append(" key=").append(str(p, "getKey"))
+                    .append(" title=").append(str(p, "getTitle"))
+                    .append(" summary=").append(str(p, "getSummary"))
+                    .append(" vis=").append(str(p, "isVisible"))
+                    .append(" order=").append(str(p, "getOrder"));
+        }
+        return sb.toString();
+    }
+
+    private static void title(Object pref, String text) {
+        try {
+            pref.getClass().getMethod("setTitle", CharSequence.class).invoke(pref, text);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 第二行的当前值。统一走 summary，不再用 COUI 的右侧 setValue（长 URL 会撑破布局）。 */
+    private static void summary(Object pref, String text) {
+        if (pref == null) {
+            return;
+        }
+        try {
+            pref.getClass().getMethod("setSummary", CharSequence.class).invoke(pref, text);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void key(Object pref, String key) {
+        try {
+            pref.getClass().getMethod("setKey", String.class).invoke(pref, key);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void click(final Context ctx, Object pref, final Runnable action) {
+        if (pref == null) {
+            return;
+        }
+        try {
+            Object listener = Proxy.newProxyInstance(
+                    clsClickListener.getClassLoader(),
+                    new Class<?>[]{clsClickListener},
+                    (proxy, method, args) -> {
+                        if ("onPreferenceClick".equals(method.getName())) {
+                            try {
+                                action.run();
+                            } catch (Throwable t) {
+                                Log.e(GalleryDavEntry.TAG, "设置项动作异常", t);
+                            }
+                            clearSelection(ctx);
+                            return Boolean.TRUE;
+                        }
+                        return null;
+                    });
+            pref.getClass().getMethod("setOnPreferenceClickListener", clsClickListener)
+                    .invoke(pref, listener);
+        } catch (Throwable t) {
+            Log.e(GalleryDavEntry.TAG, "绑定点击事件失败", t);
+        }
+    }
+
+    /**
+     * 清掉 RecyclerView 里残留的选中/按下态。
+     *
+     * COUI 的设置项在弹窗抢走焦点后会保持 activated，表现为"上一项一直灰着"。
+     * 这里不管点的是哪一项，统一把整棵树的状态复位。
+     */
+    private static void clearSelection(final Context ctx) {
+        try {
+            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                try {
+                    if (!(ctx instanceof android.app.Activity)) {
+                        return;
+                    }
+                    View root = ((android.app.Activity) ctx).getWindow().getDecorView();
+                    resetStates(root, 0);
+                } catch (Throwable ignored) {
+                }
+            }, 120);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void resetStates(View v, int depth) {
+        if (v == null || depth > 24) {
+            return;
+        }
+        try {
+            v.setPressed(false);
+            v.setSelected(false);
+            v.setActivated(false);
+        } catch (Throwable ignored) {
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                resetStates(g.getChildAt(i), depth + 1);
+            }
+        }
+    }
+
+    // ======================= 自绘输入弹窗 =======================
+
+    private static void askText(Context ctx, String titleText, String hint, String current,
+                                Consumer<String> onOk) {
+        askText(ctx, titleText, hint, current, onOk, false);
+    }
+
+    private static void askText(final Context ctx, String titleText, String hint, String current,
+                                final Consumer<String> onOk, boolean password) {
+        final Dialog dialog = new Dialog(ctx);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        final int pad = dp(ctx, 20);
+        LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(pad, pad, pad, dp(ctx, 12));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xFFFFFFFF);
+        bg.setCornerRadius(dp(ctx, 16));
+        box.setBackground(bg);
+
+        TextView titleView = new TextView(ctx);
+        titleView.setText(titleText);
+        titleView.setTextSize(17f);
+        titleView.setTextColor(0xFF111111);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(titleView, matchWrap());
+
+        final EditText et = new EditText(ctx);
+        et.setSingleLine(true);
+        et.setHint(hint);
+        et.setTextColor(0xFF111111);
+        et.setHintTextColor(0xFF9AA0A6);
+        et.setTextSize(15f);
+        if (current != null) {
+            et.setText(current);
+            et.setSelection(current.length());
+        }
+        if (password) {
+            et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        }
+        GradientDrawable editBg = new GradientDrawable();
+        editBg.setColor(0xFFF3F4F6);
+        editBg.setCornerRadius(dp(ctx, 10));
+        editBg.setStroke(dp(ctx, 1), 0xFFD8DCE3);
+        et.setBackground(editBg);
+        et.setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10));
+        LinearLayout.LayoutParams etLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        etLp.topMargin = dp(ctx, 14);
+        box.addView(et, etLp);
+
+        LinearLayout buttons = new LinearLayout(ctx);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        buttons.setGravity(Gravity.END);
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        btnLp.topMargin = dp(ctx, 14);
+
+        TextView cancel = new TextView(ctx);
+        cancel.setText("取消");
+        cancel.setTextSize(15f);
+        cancel.setTextColor(0xFF6B7280);
+        cancel.setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 12), dp(ctx, 8));
+
+        TextView ok = new TextView(ctx);
+        ok.setText("保存");
+        ok.setTextSize(15f);
+        ok.setTypeface(Typeface.DEFAULT_BOLD);
+        ok.setTextColor(0xFF0D47A1);
+        ok.setPadding(dp(ctx, 14), dp(ctx, 8), dp(ctx, 4), dp(ctx, 8));
+
+        buttons.addView(cancel);
+        buttons.addView(ok);
+        box.addView(buttons, btnLp);
+
+        dialog.setContentView(box);
+
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(0x00000000));
+            DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+            int margin = dp(ctx, 24);
+            int maxWidth = Math.min(dm.widthPixels - margin * 2, dp(ctx, 400));
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.width = maxWidth;
+            lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+            lp.gravity = Gravity.CENTER;
+            window.setAttributes(lp);
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+
+        cancel.setOnClickListener(v -> dialog.dismiss());
+        ok.setOnClickListener(v -> {
+            String value = et.getText().toString().trim();
+            dialog.dismiss();
+            onOk.accept(value);
+        });
+        dialog.setOnDismissListener(d -> clearSelection(ctx));
+        dialog.show();
+        et.requestFocus();
+    }
+
+    private static int dp(Context ctx, int value) {
+        return Math.round(value * ctx.getResources().getDisplayMetrics().density);
+    }
+
+    private static LinearLayout.LayoutParams matchWrap() {
+        return new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+    }
+
+    private static void toast(Context ctx, String msg) {
+        try {
+            Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 配置镜像：注入时读一次，改动后整包写回相册私有 SharedPreferences。 */
+    private static final class Cfg {
+        String url = "";
+        String user = "";
+        String pass = "";
+        String root = "/GalleryDav";
+        boolean wifi = true;
+        boolean charge = false;
+        boolean videos = true;
+        boolean enabled = false;
+        String status = "";
+
+        static Cfg load(Context ctx) {
+            Cfg c = new Cfg();
+            c.url = nz(Prefs.url(ctx));
+            c.user = nz(Prefs.user(ctx));
+            c.pass = nz(Prefs.pass(ctx));
+            c.root = nz(Prefs.root(ctx));
+            c.wifi = Prefs.wifiOnly(ctx);
+            c.charge = Prefs.chargeOnly(ctx);
+            c.videos = Prefs.includeVideos(ctx);
+            c.enabled = Prefs.enabled(ctx);
+            c.status = nz(Prefs.lastResult(ctx));
+            return c;
+        }
+
+        void save(Context ctx) {
+            Prefs.save(ctx, url, user, pass, root, wifi, charge, videos, enabled);
+        }
+
+        private static String nz(String s) {
+            return s == null ? "" : s;
+        }
+    }
+}

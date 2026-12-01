@@ -1,0 +1,36 @@
+# Gradle 构建产物与缓存
+.gradle/
+build/
+
+# 本地配置（含本机 SDK 路径，不能上传）
+local.properties
+
+# 构建输出文件
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+captures/
+.externalNativeBuild/
+.cxx/
+out/
+
+# Kotlin 编译缓存
+.kotlin/
+
+# IDE / 编辑器本机配置
+.idea/
+*.iml
+.vscode/
+
+# 签名文件与密钥，绝不能提交
+*.jks
+*.keystore
+keystore.properties
+signing.properties
+
+# 系统与日志文件
+.DS_Store
+Thumbs.db
+*.log

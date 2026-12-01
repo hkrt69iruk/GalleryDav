@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">相册 WebDAV</string>
+    <string name="app_description">把 ColorOS 相册的照片同步到自己的 WebDAV</string>
+</resources>

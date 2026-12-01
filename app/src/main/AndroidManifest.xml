@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 纯注入模块：没有 Activity / Service / Provider，也不申请任何权限。
+         同步代码运行在相册进程内，直接沿用相册的存储与网络权限。 -->
+    <application
+        android:allowBackup="false"
+        android:hasCode="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="false"
+        android:description="@string/app_description" />
+</manifest>

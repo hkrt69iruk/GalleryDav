@@ -1,0 +1,315 @@
+package com.muort.gallerydav.sync;
+
+import android.content.Context;
+import android.database.ContentObserver;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.Uri;
+import android.os.BatteryManager;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.MediaStore;
+import android.widget.Toast;
+
+import com.muort.gallerydav.Prefs;
+
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * 跑在相册进程里的同步调度器（事件驱动 + 兜底对账）。
+ *
+ * 三条来源：
+ * 1. 事件：注册 MediaStore 的 ContentObserver，相册里有新增/修改就 5 秒防抖后同步一次；
+ * 2. 兜底：进程启动 5 秒后跑一次，之后每小时一次全量对账，补进度丢失期间漏掉的文件；
+ * 3. 手动：设置页「立即同步」，无视开关与间隔，只要求已配置地址。
+ *
+ * 注意 Context：这个类是在 Application.attach 阶段被拉起来的，
+ * 那时 getApplicationContext() 还是 null（Application 尚未绑定），
+ * 所以这里只保存传进来的 base Context，用到的时候再惰性取 Application。
+ */
+public final class SyncDaemon {
+
+    /** 进程起来后多久做第一次兜底对账。 */
+    private static final long FIRST_DELAY_MS = 5_000L;
+    /** 兜底对账周期。 */
+    private static final long FALLBACK_MS = 60 * 60 * 1000L;
+    /** 拍照/编辑后等多久再同步，避免连拍时频繁触发。 */
+    private static final long EVENT_DEBOUNCE_MS = 5_000L;
+
+    private static final Object LOCK = new Object();
+
+    private static volatile boolean started;
+    private static volatile boolean running;
+    private static volatile String progress = "";
+    private static volatile boolean waitingCondition;
+
+    private static ScheduledExecutorService exec;
+    private static ScheduledFuture<?> debounce;
+    /** Application.attach 阶段拿到的 base Context，可能是 ContextImpl 而不是 Application。 */
+    private static volatile Context baseCtx;
+    private static volatile ContentObserver observer;
+
+    private SyncDaemon() {
+    }
+
+    /** 正在跑时的进度文案（未在跑时为空串）。 */
+    public static String progress() {
+        return progress;
+    }
+
+    public static boolean isRunning() {
+        return running;
+    }
+
+    /** 惰性解析可用 Context：优先 Application，拿不到就退回 base Context（ContextImpl 同样可用）。 */
+    private static Context ctx() {
+        Context c = baseCtx;
+        if (c == null) {
+            return null;
+        }
+        try {
+            Context app = c.getApplicationContext();
+            if (app != null) {
+                return app;
+            }
+        } catch (Throwable ignored) {
+        }
+        return c;
+    }
+
+    public static void start(final Context c) {
+        if (started) {
+            return;
+        }
+        started = true;
+        baseCtx = c;
+        Diag.log(c, "start", "调度器启动，ctx=" + (c == null ? "null" : c.getClass().getName()));
+        exec = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "gdav-worker");
+            t.setDaemon(true);
+            return t;
+        });
+        try {
+            exec.scheduleWithFixedDelay(() -> {
+                try {
+                    if (shouldAutoRun()) {
+                        runOnce(ctx(), false);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }, FIRST_DELAY_MS, FALLBACK_MS, TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            Diag.log(ctx(), "sched-err", String.valueOf(t));
+        }
+        watchMedia();
+    }
+
+    /** 监听相册内容变化：新增照片、编辑、删除都会触发。 */
+    private static void watchMedia() {
+        if (observer != null) {
+            return;
+        }
+        Context c = ctx();
+        if (c == null) {
+            Diag.log(null, "watch-err", "Context 仍为空，稍后重试");
+            return;
+        }
+        try {
+            Handler main = new Handler(Looper.getMainLooper());
+            ContentObserver ob = new ContentObserver(main) {
+                @Override
+                public void onChange(boolean selfChange) {
+                    onMediaChanged();
+                }
+
+                @Override
+                public void onChange(boolean selfChange, Uri uri) {
+                    onMediaChanged();
+                }
+            };
+            c.getContentResolver().registerContentObserver(
+                    MediaStore.Files.getContentUri("external"), true, ob);
+            observer = ob;
+            Diag.log(c, "watch", "已注册 MediaStore 观察者");
+        } catch (Throwable t) {
+            Diag.log(c, "watch-err", String.valueOf(t));
+        }
+    }
+
+    /** 内容变化 → 防抖 5 秒 → 同步。连着拍多张只会触发一次。 */
+    static void onMediaChanged() {
+        final Context c = ctx();
+        if (exec == null || c == null) {
+            return;
+        }
+        synchronized (LOCK) {
+            try {
+                if (debounce != null && !debounce.isDone()) {
+                    debounce.cancel(false);
+                }
+                debounce = exec.schedule(() -> {
+                    try {
+                        Context cc = ctx() != null ? ctx() : c;
+                        boolean auto = shouldAutoRun();
+                        Diag.log(cc, "event", "媒体变化触发：auto=" + auto
+                                + " cond=" + conditionsOk(cc));
+                        if (auto) {
+                            runOnce(cc, false);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }, EVENT_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 网络/电量条件恢复后由 {@link ConditionWatcher} 回调，立刻补跑。 */
+    static void onConditionRestored() {
+        final Context c = ctx();
+        if (c == null || exec == null) {
+            return;
+        }
+        waitingCondition = false;
+        try {
+            exec.execute(() -> {
+                try {
+                    if (shouldAutoRun()) {
+                        runOnce(ctx() != null ? ctx() : c, false);
+                    }
+                } catch (Throwable ignored) {
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 设置页「立即同步」：全量扫描 + 只传有变化的，无视开关与间隔。 */
+    public static void trigger(final Context c, final boolean toast) {
+        Runnable job = () -> runOnce(ctx() != null ? ctx() : c, toast);
+        if (exec != null) {
+            try {
+                exec.execute(job);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        Thread t = new Thread(job, "gdav-manual");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static boolean shouldAutoRun() {
+        Context c = ctx();
+        return c != null && Prefs.enabled(c) && Prefs.configured(c);
+    }
+
+    private static boolean conditionsOk(Context c) {
+        try {
+            if (c == null) {
+                return false;
+            }
+            if (Prefs.chargeOnly(c)) {
+                BatteryManager bm = c.getSystemService(BatteryManager.class);
+                if (bm != null && !bm.isCharging()) {
+                    return false;
+                }
+            }
+            if (Prefs.wifiOnly(c)) {
+                ConnectivityManager cm = c.getSystemService(ConnectivityManager.class);
+                if (cm == null) {
+                    return false;
+                }
+                Network n = cm.getActiveNetwork();
+                NetworkCapabilities cap = n == null ? null : cm.getNetworkCapabilities(n);
+                if (cap == null) {
+                    return false;
+                }
+                return cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || cap.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
+            }
+            return true;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private static void runOnce(Context c, boolean toast) {
+        if (c == null) {
+            Diag.log(null, "run-err", "Context 为空，跳过本轮");
+            return;
+        }
+        // 上次（attach 阶段）注册失败的话，这里补一次
+        watchMedia();
+        synchronized (LOCK) {
+            if (running) {
+                return;
+            }
+            if (!Prefs.configured(c)) {
+                if (toast) {
+                    toast(c, "先填 WebDAV 地址");
+                }
+                return;
+            }
+            if (!conditionsOk(c)) {
+                if (!waitingCondition) {
+                    waitingCondition = true;
+                    ConditionWatcher.arm(c);
+                }
+                if (toast) {
+                    toast(c, "等网络/电量条件满足后自动继续");
+                }
+                return;
+            }
+            running = true;
+        }
+        waitingCondition = false;
+        ConditionWatcher.disarm(c);
+
+        try {
+            SyncEngine.Result r = SyncEngine.run(c, new SyncEngine.Callback() {
+                @Override
+                public void onProgress(int done, int total, String current) {
+                    if (done == total || done % 5 == 0) {
+                        progress = "同步中 " + done + "/" + total + " · " + current;
+                    }
+                }
+
+                @Override
+                public boolean isCancelled() {
+                    return false;
+                }
+            });
+            progress = "";
+            Prefs.recordResult(c, r.message);
+            if (toast) {
+                toast(c, r.message);
+            }
+        } catch (Throwable t) {
+            progress = "";
+            String msg = "同步异常：" + SyncEngine.shortError(t);
+            Prefs.recordResult(c, msg);
+            if (toast) {
+                toast(c, msg);
+            }
+        } finally {
+            running = false;
+        }
+    }
+
+    private static void toast(final Context c, final String msg) {
+        try {
+            new Handler(Looper.getMainLooper()).post(() -> {
+                try {
+                    Toast.makeText(c, msg, Toast.LENGTH_LONG).show();
+                } catch (Throwable ignored) {
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+}

@@ -1,0 +1,17 @@
+# 统一行尾：文件在仓库中以 LF 存储，检出也保持 LF（覆盖 Windows 上 Git 默认的 autocrlf 转换）
+* text=auto eol=lf
+
+# Windows 批处理脚本必须保持 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制文件不做行尾转换
+*.jar binary
+*.apk binary
+*.aab binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.zip binary
