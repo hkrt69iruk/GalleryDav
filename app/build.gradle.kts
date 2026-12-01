@@ -33,8 +33,8 @@ android {
         applicationId = "io.github.muort521.gallerydav"
         minSdk = 29
         targetSdk = 37
-        versionCode = 170
-        versionName = "1.7.0"
+        versionCode = 171
+        versionName = "1.7.1"
         // 发布版默认关日志；要抓现场就 -PverboseLogs=true 打一个测试包（签名不变，可覆盖安装）
         buildConfigField(
             "boolean",
