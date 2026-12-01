@@ -85,13 +85,20 @@ public final class SyncEngine {
                     if (remoteDeleted >= DELETE_BUDGET) {
                         break;
                     }
+                    // 下载回来的条目 remote 带 down: 前缀，真正要删的是前缀后面那段
+                    boolean owned = le.remote.startsWith(Ledger.DOWN_PREFIX);
+                    String remote = owned
+                            ? le.remote.substring(Ledger.DOWN_PREFIX.length()) : le.remote;
                     try {
-                        client.delete(le.remote);
+                        client.delete(remote);
                         ledger.remove(e.getKey());
+                        if (owned) {
+                            ledger.removeDown(remote);
+                        }
                         remoteDeleted++;
                     } catch (Throwable t) {
                         delFailed++;
-                        Diag.log(context, "del-remote-err", le.remote + " → " + shortError(t));
+                        Diag.log(context, "del-remote-err", remote + " → " + shortError(t));
                     }
                 }
             }
@@ -161,6 +168,12 @@ public final class SyncEngine {
             String remotePath = remoteDir + "/" + fileNameOf(item);
 
             Ledger.Entry old = snap.get(item.id);
+            // 下载回来的文件：账本里带 down: 前缀，或就躺在下载落地目录里 → 不再往云端传
+            if (Ledger.isOwned(old) || underDownloadDir(item.relativePath)) {
+                r.skipped++;
+                progress(item);
+                return true;
+            }
             boolean same = old != null
                     && old.state == Ledger.STATE_OK
                     && old.size == item.size
@@ -202,6 +215,15 @@ public final class SyncEngine {
                 cb.onProgress(done, 0, item.name);
             }
         }
+    }
+
+    /** 下载落地目录（Pictures/GalleryDav）里的文件不参与上传，防止自己跟自己同步。 */
+    static boolean underDownloadDir(String relativePath) {
+        if (relativePath == null) {
+            return false;
+        }
+        return relativePath.toLowerCase(Locale.US)
+                .startsWith("pictures/gallerydav");
     }
 
     /** 只发一次「连通性 + 认证」探针，用于设置页自检。 */

@@ -37,6 +37,8 @@ public final class SyncDaemon {
     private static final long FIRST_DELAY_MS = 5_000L;
     /** 兜底对账周期。 */
     private static final long FALLBACK_MS = 60 * 60 * 1000L;
+    /** 开了「下载云端新增」时的兜底周期：WebDAV 没有推送，只能主动轮询云端。 */
+    private static final long FALLBACK_DOWNLOAD_MS = 15 * 60 * 1000L;
     /** 拍照/编辑后等多久再同步，避免连拍时频繁触发。 */
     private static final long EVENT_DEBOUNCE_MS = 5_000L;
 
@@ -94,18 +96,36 @@ public final class SyncDaemon {
             return t;
         });
         try {
-            exec.scheduleWithFixedDelay(() -> {
+            // 自调度而不是固定周期：开了云端下载就缩短到 15 分钟，关掉就回 1 小时
+            scheduleFallback(FIRST_DELAY_MS);
+        } catch (Throwable t) {
+            Diag.log(ctx(), "sched-err", String.valueOf(t));
+        }
+        watchMedia();
+    }
+
+    private static void scheduleFallback(long delayMs) {
+        if (exec == null) {
+            return;
+        }
+        try {
+            exec.schedule(() -> {
                 try {
                     if (shouldAutoRun()) {
                         runOnce(ctx(), false);
                     }
                 } catch (Throwable ignored) {
                 }
-            }, FIRST_DELAY_MS, FALLBACK_MS, TimeUnit.MILLISECONDS);
+                scheduleFallback(nextFallbackDelay());
+            }, Math.max(1000L, delayMs), TimeUnit.MILLISECONDS);
         } catch (Throwable t) {
             Diag.log(ctx(), "sched-err", String.valueOf(t));
         }
-        watchMedia();
+    }
+
+    private static long nextFallbackDelay() {
+        Context c = ctx();
+        return c != null && Prefs.download(c) ? FALLBACK_DOWNLOAD_MS : FALLBACK_MS;
     }
 
     /** 监听相册内容变化：新增照片、编辑、删除都会触发。 */
@@ -290,14 +310,53 @@ public final class SyncDaemon {
                 }
             });
             progress = "";
-            Prefs.recordResult(c, r.message);
+            String message = r.message;
+            // 上传 / 下载分开记账（设置页两行分开显示）
+            Prefs.recordUpload(c, r.message);
+            // 1.6.0：云端新增 → 本地（只在开关打开时跑，失败不影响上传结果）
+            if (Prefs.download(c)) {
+                try {
+                    Ledger ledger = new Ledger(c);
+                    SyncDown.Result d = SyncDown.run(c, new SyncEngine.Callback() {
+                        @Override
+                        public void onProgress(int done, int total, String current) {
+                            if (done % 5 == 0 || done == total) {
+                                progress = "下载中 " + done + "/" + total + " · " + current;
+                            }
+                        }
+
+                        @Override
+                        public boolean isCancelled() {
+                            return false;
+                        }
+                    }, ledger);
+                    progress = "";
+                    String dl;
+                    if (!d.listed) {
+                        dl = "扫描 0 · 下载 0 · 跳过 0 · 失败 1（列目录：" + d.lastError + "）";
+                    } else {
+                        // 与上传行同构：扫描 · 下载 · 跳过 · 失败（0 也显示，便于确认跑过）
+                        dl = "扫描 " + d.remoteFiles
+                                + " · 下载 " + d.downloaded
+                                + " · 跳过 " + d.skipped
+                                + " · 失败 " + d.failed;
+                    }
+                    Prefs.recordDownload(c, dl);
+                    message = message + " · " + dl;
+                } catch (Throwable t) {
+                    progress = "";
+                    String dl = "异常：" + SyncEngine.shortError(t);
+                    Prefs.recordDownload(c, dl);
+                    message = message + " · 下载" + dl;
+                }
+            }
             if (toast) {
-                toast(c, r.message);
+                toast(c, message);
             }
         } catch (Throwable t) {
             progress = "";
             String msg = "同步异常：" + SyncEngine.shortError(t);
-            Prefs.recordResult(c, msg);
+            Prefs.recordUpload(c, msg);
             if (toast) {
                 toast(c, msg);
             }

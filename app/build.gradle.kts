@@ -26,8 +26,8 @@ android {
         applicationId = "com.muort.gallerydav"
         minSdk = 29
         targetSdk = 37
-        versionCode = 151
-        versionName = "1.5.1"
+        versionCode = 165
+        versionName = "1.6.5"
     }
 
     signingConfigs {

@@ -28,7 +28,9 @@ import javax.net.ssl.SSLSocketFactory;
  * ProtocolException: Expected one of [...] but was PROPFIND。
  *
  * 这里自己起 Socket（TLS 走 SSLSocket + SNI + 主机名校验），
- * 只实现同步需要的最小子集：固定 Content-Length 请求体、读状态行/头部/一小段正文。
+ * 只实现同步需要的最小子集：固定 Content-Length 请求体、读状态行/头部，
+ * 正文要么读一小段（诊断）、要么读到有上限的缓冲（PROPFIND）、
+ * 要么直接流式写进 OutputStream（GET 下载，1.6.0）。
  */
 final class DavHttp {
 
@@ -53,12 +55,41 @@ final class DavHttp {
         }
 
         String header(String name) {
-            for (Map.Entry<String, String> e : headers.entrySet()) {
-                if (e.getKey().equalsIgnoreCase(name)) {
-                    return e.getValue();
+            return DavHttp.header(headers, name);
+        }
+    }
+
+    /** 已发完请求、读好状态行与头部的连接；正文由调用方决定怎么读。 */
+    private static final class Conn implements AutoCloseable {
+        final int code;
+        final String reason;
+        final Map<String, String> headers;
+        final InputStream in;
+        final Socket socket;
+        final SSLSocket ssl;
+
+        Conn(int code, String reason, Map<String, String> headers, InputStream in,
+             Socket socket, SSLSocket ssl) {
+            this.code = code;
+            this.reason = reason;
+            this.headers = headers;
+            this.in = in;
+            this.socket = socket;
+            this.ssl = ssl;
+        }
+
+        @Override
+        public void close() {
+            try {
+                if (ssl != null) {
+                    ssl.close();
                 }
+            } catch (Throwable ignored) {
             }
-            return null;
+            try {
+                socket.close();
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -75,6 +106,150 @@ final class DavHttp {
     static Resp request(String method, String urlStr, Map<String, String> extraHeaders,
                         String authHeader, InputStream body, long bodyLen, String contentType,
                         int maxBody) throws IOException {
+        try (Conn c = open(method, urlStr, extraHeaders, authHeader, body, bodyLen, contentType)) {
+            String snippet = "";
+            String fullBody = null;
+            String te = header(c.headers, "Transfer-Encoding");
+            boolean chunked = te != null && te.toLowerCase(Locale.US).contains("chunked");
+
+            if (maxBody > 0) {
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                try {
+                    if (chunked) {
+                        readChunked(c.in, bos, maxBody);
+                    } else {
+                        byte[] buf = new byte[8192];
+                        int total = 0;
+                        int n;
+                        long cl = parseLong(header(c.headers, "Content-Length"), -1);
+                        while (total < maxBody
+                                && (cl <= 0 || total < cl)
+                                && (n = c.in.read(buf, 0, Math.min(buf.length, maxBody - total))) > 0) {
+                            bos.write(buf, 0, n);
+                            total += n;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                fullBody = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+                if (c.code >= 400) {
+                    snippet = shortSnippet(fullBody);
+                }
+            } else if (c.code >= 400 || c.code == 207) {
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[256];
+                int total = 0;
+                int n;
+                try {
+                    while (total < SNIPPET_MAX && (n = c.in.read(buf)) > 0) {
+                        bos.write(buf, 0, n);
+                        total += n;
+                    }
+                } catch (Throwable ignored) {
+                }
+                snippet = shortSnippet(new String(bos.toByteArray(), StandardCharsets.UTF_8));
+            }
+
+            return new Resp(c.code, c.reason, new HashMap<>(c.headers), snippet, fullBody);
+        }
+    }
+
+    /**
+     * GET 并把正文流式写进 sink（不缓存整份文件）。返回写入的字节数。
+     * 1.6.0 起用于「云端新增 → 本地相册」。
+     *
+     * 1.6.3：跟随 301/302/303/307/308（123pan 这类网盘的下载地址会 302 到 CDN）。
+     * 跳到别的主机时不再带 Authorization，避免把账号密码发给 CDN。
+     */
+    static long download(String urlStr, Map<String, String> extraHeaders, String authHeader,
+                         OutputStream sink) throws IOException {
+        String target = urlStr;
+        String auth = authHeader;
+        for (int hop = 0; hop < 6; hop++) {
+            try (Conn c = open("GET", target, extraHeaders, auth, null, 0, null)) {
+                if (isRedirect(c.code)) {
+                    String loc = header(c.headers, "Location");
+                    if (loc == null || loc.isEmpty()) {
+                        throw new IOException("下载失败：" + describe(c.code, c.reason) + "（没有 Location）");
+                    }
+                    String next = resolve(target, loc.trim());
+                    if (!sameHost(target, next)) {
+                        auth = null;
+                    }
+                    target = next;
+                    continue;
+                }
+                if (!isSuccess(c.code)) {
+                    String snippet = "";
+                    try {
+                        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                        byte[] buf = new byte[256];
+                        int total = 0;
+                        int n;
+                        while (total < SNIPPET_MAX && (n = c.in.read(buf)) > 0) {
+                            bos.write(buf, 0, n);
+                            total += n;
+                        }
+                        snippet = shortSnippet(new String(bos.toByteArray(), StandardCharsets.UTF_8));
+                    } catch (Throwable ignored) {
+                    }
+                    throw new IOException("下载失败：" + describe(c.code, c.reason)
+                            + (snippet.isEmpty() ? "" : " · " + snippet));
+                }
+
+                String te = header(c.headers, "Transfer-Encoding");
+                boolean chunked = te != null && te.toLowerCase(Locale.US).contains("chunked");
+                long written;
+                if (chunked) {
+                    written = copyChunked(c.in, sink);
+                } else {
+                    long cl = parseLong(header(c.headers, "Content-Length"), -1);
+                    byte[] buf = new byte[64 * 1024];
+                    long total = 0;
+                    int n;
+                    while ((n = c.in.read(buf)) > 0) {
+                        sink.write(buf, 0, n);
+                        total += n;
+                        if (cl > 0 && total >= cl) {
+                            break;
+                        }
+                    }
+                    written = total;
+                }
+                sink.flush();
+                return written;
+            }
+        }
+        throw new IOException("下载失败：重定向次数过多（>6）");
+    }
+
+    private static boolean isRedirect(int code) {
+        return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+    }
+
+    private static String resolve(String base, String location) {
+        try {
+            return new URL(new URL(base), location).toString();
+        } catch (Throwable t) {
+            return location;
+        }
+    }
+
+    private static boolean sameHost(String a, String b) {
+        try {
+            URL ua = new URL(a);
+            URL ub = new URL(b);
+            int pa = ua.getPort() > 0 ? ua.getPort() : ("https".equalsIgnoreCase(ua.getProtocol()) ? 443 : 80);
+            int pb = ub.getPort() > 0 ? ub.getPort() : ("https".equalsIgnoreCase(ub.getProtocol()) ? 443 : 80);
+            return ua.getHost().equalsIgnoreCase(ub.getHost()) && pa == pb;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static Conn open(String method, String urlStr, Map<String, String> extraHeaders,
+                             String authHeader, InputStream body, long bodyLen, String contentType)
+            throws IOException {
 
         URL url = new URL(urlStr);
         boolean tls = "https".equalsIgnoreCase(url.getProtocol());
@@ -87,6 +262,7 @@ final class DavHttp {
 
         Socket socket = new Socket();
         SSLSocket ssl = null;
+        boolean ok = false;
         try {
             socket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT);
             socket.setSoTimeout(READ_TIMEOUT);
@@ -116,7 +292,9 @@ final class DavHttp {
                 head.append(':').append(port);
             }
             head.append("\r\n");
-            head.append("Authorization: ").append(authHeader).append("\r\n");
+            if (authHeader != null && !authHeader.isEmpty()) {
+                head.append("Authorization: ").append(authHeader).append("\r\n");
+            }
             head.append("User-Agent: GalleryDav/1.0 (Android)\r\n");
             head.append("Accept: */*\r\n");
             head.append("Connection: close\r\n");
@@ -173,58 +351,21 @@ final class DavHttp {
                 }
             }
 
-            String snippet = "";
-            String fullBody = null;
-            String te = header(headers, "Transfer-Encoding");
-            boolean chunked = te != null && te.toLowerCase(Locale.US).contains("chunked");
-
-            if (maxBody > 0) {
-                ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                try {
-                    if (chunked) {
-                        readChunked(in, bos, maxBody);
-                    } else {
-                        byte[] buf = new byte[8192];
-                        int total = 0;
-                        int n;
-                        while (total < maxBody
-                                && (n = in.read(buf, 0, Math.min(buf.length, maxBody - total))) > 0) {
-                            bos.write(buf, 0, n);
-                            total += n;
-                        }
-                    }
-                } catch (Throwable ignored) {
-                }
-                fullBody = new String(bos.toByteArray(), StandardCharsets.UTF_8);
-                if (code >= 400) {
-                    snippet = shortSnippet(fullBody);
-                }
-            } else if (code >= 400 || code == 207) {
-                ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                byte[] buf = new byte[256];
-                int total = 0;
-                int n;
-                try {
-                    while (total < SNIPPET_MAX && (n = in.read(buf)) > 0) {
-                        bos.write(buf, 0, n);
-                        total += n;
-                    }
-                } catch (Throwable ignored) {
-                }
-                snippet = shortSnippet(new String(bos.toByteArray(), StandardCharsets.UTF_8));
-            }
-
-            return new Resp(code, reason, new HashMap<>(headers), snippet, fullBody);
+            Conn conn = new Conn(code, reason, headers, in, socket, ssl);
+            ok = true;
+            return conn;
         } finally {
-            try {
-                if (ssl != null) {
-                    ssl.close();
+            if (!ok) {
+                try {
+                    if (ssl != null) {
+                        ssl.close();
+                    }
+                } catch (Throwable ignored) {
                 }
-            } catch (Throwable ignored) {
-            }
-            try {
-                socket.close();
-            } catch (Throwable ignored) {
+                try {
+                    socket.close();
+                } catch (Throwable ignored) {
+                }
             }
         }
     }
@@ -234,28 +375,22 @@ final class DavHttp {
         return s.length() > 200 ? s.substring(0, 200) : s;
     }
 
-    /** 解 Transfer-Encoding: chunked 的正文。 */
+    private static long parseLong(String s, long def) {
+        if (s == null) {
+            return def;
+        }
+        try {
+            return Long.parseLong(s.trim());
+        } catch (Throwable t) {
+            return def;
+        }
+    }
+
+    /** 解 Transfer-Encoding: chunked 的正文（有上限，用于 PROPFIND）。 */
     private static void readChunked(InputStream in, ByteArrayOutputStream out, int max)
             throws IOException {
         while (true) {
-            String sizeLine = readLine(in);
-            if (sizeLine == null) {
-                return;
-            }
-            int semi = sizeLine.indexOf(';');
-            if (semi >= 0) {
-                sizeLine = sizeLine.substring(0, semi);
-            }
-            sizeLine = sizeLine.trim();
-            if (sizeLine.isEmpty()) {
-                continue;
-            }
-            int size;
-            try {
-                size = Integer.parseInt(sizeLine, 16);
-            } catch (NumberFormatException e) {
-                return;
-            }
+            int size = readChunkSize(in);
             if (size <= 0) {
                 return;
             }
@@ -276,6 +411,49 @@ final class DavHttp {
             if (out.size() >= max) {
                 return;
             }
+        }
+    }
+
+    /** 解 chunked 并直接写进 sink（无上限，用于 GET 下载）。 */
+    private static long copyChunked(InputStream in, OutputStream sink) throws IOException {
+        long total = 0;
+        byte[] buf = new byte[64 * 1024];
+        while (true) {
+            int size = readChunkSize(in);
+            if (size <= 0) {
+                return total;
+            }
+            int left = size;
+            while (left > 0) {
+                int n = in.read(buf, 0, Math.min(buf.length, left));
+                if (n < 0) {
+                    return total;
+                }
+                sink.write(buf, 0, n);
+                total += n;
+                left -= n;
+            }
+            readLine(in);
+        }
+    }
+
+    private static int readChunkSize(InputStream in) throws IOException {
+        String sizeLine = readLine(in);
+        if (sizeLine == null) {
+            return -1;
+        }
+        int semi = sizeLine.indexOf(';');
+        if (semi >= 0) {
+            sizeLine = sizeLine.substring(0, semi);
+        }
+        sizeLine = sizeLine.trim();
+        if (sizeLine.isEmpty()) {
+            return 0;
+        }
+        try {
+            return Integer.parseInt(sizeLine, 16);
+        } catch (NumberFormatException e) {
+            return -1;
         }
     }
 

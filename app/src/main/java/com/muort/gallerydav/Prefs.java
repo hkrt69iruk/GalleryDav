@@ -23,7 +23,13 @@ public final class Prefs {
     public static final String K_ENABLED = "enabled";
     public static final String K_LAST_RESULT = "last_result";
     public static final String K_LAST_AT = "last_at";
+    /** 1.6.4 起上传 / 下载分开记账。 */
+    public static final String K_LAST_UP = "last_up";
+    public static final String K_LAST_UP_AT = "last_up_at";
+    public static final String K_LAST_DOWN = "last_down";
+    public static final String K_LAST_DOWN_AT = "last_down_at";
     public static final String K_MODE = "mode";
+    public static final String K_DOWNLOAD = "download";
 
     /** 备份：只上传，远端永不删除。 */
     public static final String MODE_BACKUP = "backup";
@@ -100,6 +106,15 @@ public final class Prefs {
         sp(c).edit().putString(K_MODE, sync ? MODE_SYNC : MODE_BACKUP).apply();
     }
 
+    /** 是否把云端新增的图片 / 视频拉回相册（默认关）。 */
+    public static boolean download(Context c) {
+        return sp(c).getBoolean(K_DOWNLOAD, false);
+    }
+
+    public static void setDownload(Context c, boolean on) {
+        sp(c).edit().putBoolean(K_DOWNLOAD, on).apply();
+    }
+
     public static boolean configured(Context c) {
         return !url(c).trim().isEmpty();
     }
@@ -124,6 +139,42 @@ public final class Prefs {
                 .putString(K_LAST_RESULT, message)
                 .putLong(K_LAST_AT, System.currentTimeMillis())
                 .apply();
+    }
+
+    /** 上传阶段的结果（「上次上传」用）。 */
+    public static String lastUpload(Context c) {
+        String s = stamp(c, K_LAST_UP, K_LAST_UP_AT);
+        return s.isEmpty() ? lastResult(c) : s;   // 老版本只有 last_result，做一次回退
+    }
+
+    public static void recordUpload(Context c, String message) {
+        sp(c).edit()
+                .putString(K_LAST_UP, message)
+                .putLong(K_LAST_UP_AT, System.currentTimeMillis())
+                .apply();
+    }
+
+    /** 下载阶段的结果（「上次下载」用）。 */
+    public static String lastDownload(Context c) {
+        return stamp(c, K_LAST_DOWN, K_LAST_DOWN_AT);
+    }
+
+    public static void recordDownload(Context c, String message) {
+        sp(c).edit()
+                .putString(K_LAST_DOWN, message)
+                .putLong(K_LAST_DOWN_AT, System.currentTimeMillis())
+                .apply();
+    }
+
+    private static String stamp(Context c, String kMsg, String kAt) {
+        String msg = sp(c).getString(kMsg, "");
+        long at = sp(c).getLong(kAt, 0);
+        if (at <= 0 || msg.isEmpty()) {
+            return msg;
+        }
+        java.text.SimpleDateFormat f =
+                new java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US);
+        return "[" + f.format(new java.util.Date(at)) + "] " + msg;
     }
 
     public static void save(Context c, String url, String user, String pass, String root,

@@ -53,6 +53,7 @@ final class SettingsInjector {
     private static final String K_PASS = "gdav_pass";
     private static final String K_ROOT = "gdav_root";
     private static final String K_MODE = "gdav_mode";
+    private static final String K_DOWN = "gdav_down";
     private static final String K_WIFI = "gdav_wifi";
     private static final String K_CHARGE = "gdav_charge";
     private static final String K_VIDEO = "gdav_video";
@@ -60,6 +61,7 @@ final class SettingsInjector {
     private static final String K_SYNC = "gdav_sync_now";
     private static final String K_PROBE = "gdav_probe";
     private static final String K_STATUS = "gdav_status";
+    private static final String K_STATUS_DOWN = "gdav_status_down";
 
     /** 两行式（标题 + 值）优先，右侧带值的 COUIMenuPreference 一律不用，避免长 URL 撑破屏幕。 */
     private static final String[] ROW_CLASSES = {
@@ -75,10 +77,12 @@ final class SettingsInjector {
     /** 「同步模式」二次确认的时间窗。 */
     private static volatile long lastModeHint;
 
-    /** 「上次同步」那一行，配合同步线程做实时刷新。 */
+    /** 「上次上传」/「上次下载」两行，配合同步线程做实时刷新。 */
     private static volatile Object statusPref;
+    private static volatile Object downStatusPref;
     private static volatile Context tickCtx;
     private static volatile String lastShown = "";
+    private static volatile String lastShownDown = "";
     private static final Handler TICKER_HANDLER = new Handler(Looper.getMainLooper());
     private static final Runnable TICKER = new Runnable() {
         @Override
@@ -259,6 +263,22 @@ final class SettingsInjector {
             summary(pMode, modeText(cfg.syncMode));
         });
 
+        // --- 下载云端新增（1.6.0） ---
+        final Object pDown = row(ctx);
+        title(pDown, "下载云端新增");
+        key(pDown, K_DOWN);
+        summary(pDown, cfg.download
+                ? "开（云端新文件会拉回相册 Pictures/GalleryDav）"
+                : "关（只上传，云端多出来的文件不会回来）");
+        click(ctx, pDown, () -> {
+            cfg.download = !cfg.download;
+            Prefs.setDownload(ctx, cfg.download);
+            summary(pDown, cfg.download
+                    ? "开（云端新文件会拉回相册 Pictures/GalleryDav）"
+                    : "关（只上传，云端多出来的文件不会回来）");
+            toast(ctx, cfg.download ? "下次同步会拉取云端新增" : "已关闭云端下载");
+        });
+
         // --- 开关项 ---
         final Object pWifi = row(ctx);
         title(pWifi, "仅 Wi-Fi 上传");
@@ -352,22 +372,35 @@ final class SettingsInjector {
         });
 
         final Object pStatus = row(ctx);
-        title(pStatus, "上次同步");
+        title(pStatus, "上次上传");
         key(pStatus, K_STATUS);
         summary(pStatus, cfg.status.isEmpty() ? "尚未运行" : cfg.status);
         click(ctx, pStatus, () -> {
             String prog = SyncDaemon.progress();
-            String s = prog.isEmpty() ? Prefs.lastResult(ctx) : prog;
+            String s = !prog.isEmpty() && !prog.startsWith("下载中") ? prog : Prefs.lastUpload(ctx);
             summary(pStatus, s.isEmpty() ? "尚未运行" : s);
         });
+
+        final Object pStatusDown = row(ctx);
+        title(pStatusDown, "上次下载");
+        key(pStatusDown, K_STATUS_DOWN);
+        summary(pStatusDown, downloadText(ctx));
+        click(ctx, pStatusDown, () -> {
+            String prog = SyncDaemon.progress();
+            String s = prog.startsWith("下载中") ? prog : Prefs.lastDownload(ctx);
+            summary(pStatusDown, s.isEmpty() ? downloadText(ctx) : s);
+        });
+
         statusPref = pStatus;
+        downStatusPref = pStatusDown;
         tickCtx = ctx;
         lastShown = "";
+        lastShownDown = "";
 
         // --- 组装 ---
         // 注意顺序：COUI 的分组必须先 attach 到页面，再往里塞子项，
         // 反过来（先塞子项再挂分组）会直接抛异常，整块就消失了。
-        Object[] rows = {pUrl, pUser, pPass, pRoot, pMode, pWifi, pCharge, pVideo, pAuto, pSync, pProbe, pStatus};
+        Object[] rows = {pUrl, pUser, pPass, pRoot, pMode, pDown, pWifi, pCharge, pVideo, pAuto, pSync, pProbe, pStatus, pStatusDown};
 
         // 位置：插到「浏览」分组之前，也就是「同步与传输」后面，比挂在页面最底部合理。
         int at = indexOfTitled(screen, "浏览");
@@ -433,24 +466,44 @@ final class SettingsInjector {
     }
 
     private static void updateStatusLine() {
-        Object p = statusPref;
+        Object up = statusPref;
+        Object down = downStatusPref;
         Context c = tickCtx;
-        if (p == null || c == null) {
+        if (c == null || (up == null && down == null)) {
             return;
         }
         String prog = SyncDaemon.progress();
-        String text;
-        if (!prog.isEmpty()) {
-            text = prog;
-        } else {
-            String r = Prefs.lastResult(c);
-            text = r.isEmpty() ? "尚未运行" : r;
+        boolean downloading = prog.startsWith("下载中");
+
+        String upText = downloading || prog.isEmpty()
+                ? upFallback(c) : prog;
+        String downText = downloading ? prog
+                : (Prefs.download(c) ? (Prefs.lastDownload(c).isEmpty() ? "尚未运行" : Prefs.lastDownload(c))
+                : "未开启");
+
+        if (up != null && !upText.equals(lastShown)) {
+            lastShown = upText;
+            summary(up, upText);
         }
-        if (text.equals(lastShown)) {
-            return;
+        if (down != null && !downText.equals(lastShownDown)) {
+            lastShownDown = downText;
+            summary(down, downText);
         }
-        lastShown = text;
-        summary(p, text);
+    }
+
+    private static String upFallback(Context c) {
+        String r = Prefs.lastUpload(c);
+        return r.isEmpty() ? "尚未运行" : r;
+    }
+
+    /** 「上次下载」这一行的默认文案。 */
+    private static String downloadText(Context c) {
+        if (!Prefs.download(c)) {
+            String last = Prefs.lastDownload(c);
+            return last.isEmpty() ? "未开启" : last + "（当前关闭）";
+        }
+        String last = Prefs.lastDownload(c);
+        return last.isEmpty() ? "尚未运行" : last;
     }
 
     private static void refreshStatus(Object fragment) throws Exception {
@@ -463,16 +516,19 @@ final class SettingsInjector {
             clearSelection((Context) ctxObj);
         }
         Object p = find(screen, K_STATUS);
-        if (p == null) {
-            return;
-        }
+        Object pd = find(screen, K_STATUS_DOWN);
         if (!(ctxObj instanceof Context)) {
             return;
         }
+        Context cc = (Context) ctxObj;
         String prog = SyncDaemon.progress();
-        String s = prog.isEmpty() ? Prefs.lastResult((Context) ctxObj) : prog;
-        if (!s.isEmpty()) {
-            summary(p, s);
+        String upText = !prog.isEmpty() && !prog.startsWith("下载中") ? prog : upFallback(cc);
+        String downText = prog.startsWith("下载中") ? prog : downloadText(cc);
+        if (p != null && !upText.isEmpty()) {
+            summary(p, upText);
+        }
+        if (pd != null && !downText.isEmpty()) {
+            summary(pd, downText);
         }
     }
 
@@ -882,6 +938,7 @@ final class SettingsInjector {
         boolean videos = true;
         boolean enabled = false;
         boolean syncMode = false;
+        boolean download = false;
         String status = "";
 
         static Cfg load(Context ctx) {
@@ -895,13 +952,15 @@ final class SettingsInjector {
             c.videos = Prefs.includeVideos(ctx);
             c.enabled = Prefs.enabled(ctx);
             c.syncMode = Prefs.syncMode(ctx);
-            c.status = nz(Prefs.lastResult(ctx));
+            c.download = Prefs.download(ctx);
+            c.status = nz(Prefs.lastUpload(ctx));
             return c;
         }
 
         void save(Context ctx) {
             Prefs.save(ctx, url, user, pass, root, wifi, charge, videos, enabled);
             Prefs.setSyncMode(ctx, syncMode);
+            Prefs.setDownload(ctx, download);
         }
 
         private static String nz(String s) {

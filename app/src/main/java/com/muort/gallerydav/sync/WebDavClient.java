@@ -2,14 +2,28 @@ package com.muort.gallerydav.sync;
 
 import android.util.Base64;
 
+import org.xmlpull.v1.XmlPullParser;
+
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.StringReader;
+import java.net.URL;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TimeZone;
 
 /**
  * WebDAV 客户端：MKCOL / PUT / DELETE / MOVE / OPTIONS。
@@ -139,5 +153,217 @@ public final class WebDavClient {
                     + (r.snippet.isEmpty() ? "" : " · " + r.snippet));
         }
         return r.code;
+    }
+
+    // ======================= 列目录 / 下载（1.6.0：云端 → 本地） =======================
+
+    /** 远端的一项。path 与 PUT 使用同一套写法：相对 WebDAV 根、以 / 开头、已解码。 */
+    public static final class Entry {
+        public final String path;
+        public final long size;
+        /** 秒，未知为 0 */
+        public final long mtime;
+        public final boolean dir;
+
+        Entry(String path, long size, long mtime, boolean dir) {
+            this.path = path;
+            this.size = size;
+            this.mtime = mtime;
+            this.dir = dir;
+        }
+    }
+
+    private static final int MAX_BODY = 8 * 1024 * 1024;
+    private static final int MAX_DIRS = 2000;
+    private static final int MAX_FILES = 100000;
+
+    private static final String PROPFIND_BODY =
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                    + "<d:propfind xmlns:d=\"DAV:\"><d:prop>"
+                    + "<d:resourcetype/><d:getcontentlength/><d:getlastmodified/>"
+                    + "</d:prop></d:propfind>";
+
+    /**
+     * 递归列出 dirPath 下的所有文件（Depth:1 逐层 BFS，不依赖 Depth:infinity，
+     * 因为不少 WebDAV 服务器禁用了 infinity）。
+     */
+    public java.util.List<Entry> listTree(String dirPath) throws IOException {
+        java.util.List<Entry> files = new java.util.ArrayList<>();
+        java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
+        String start = dirPath == null || dirPath.isEmpty() ? "/" : dirPath;
+        queue.add(trimSlash(start));
+        int dirs = 0;
+        while (!queue.isEmpty()) {
+            String dir = queue.poll();
+            if (++dirs > MAX_DIRS) {
+                throw new IOException("远端目录过多（>" + MAX_DIRS + "），本轮跳过下载");
+            }
+            Map<String, String> h = new HashMap<>();
+            h.put("Depth", "1");
+            byte[] body = PROPFIND_BODY.getBytes(StandardCharsets.UTF_8);
+            DavHttp.Resp r = DavHttp.request("PROPFIND", url(dir), h, authHeader,
+                    new java.io.ByteArrayInputStream(body), body.length,
+                    "application/xml; charset=utf-8", MAX_BODY);
+            if (r.code != 207 && !DavHttp.isSuccess(r.code)) {
+                throw new IOException("列目录失败：" + DavHttp.describe(r.code, r.reason)
+                        + " " + dir + (r.snippet.isEmpty() ? "" : " · " + r.snippet));
+            }
+            if (r.body == null || r.body.isEmpty()) {
+                continue;
+            }
+            for (Entry e : parseMultiStatus(r.body)) {
+                if (samePath(e.path, dir)) {
+                    continue;
+                }
+                if (e.dir) {
+                    queue.add(e.path);
+                } else {
+                    files.add(e);
+                    if (files.size() > MAX_FILES) {
+                        throw new IOException("远端文件过多（>" + MAX_FILES + "），本轮跳过下载");
+                    }
+                }
+            }
+        }
+        return files;
+    }
+
+    /** 下载一个远端文件，正文直接写进 out。返回写入字节数。 */
+    public long download(String remotePath, java.io.OutputStream out) throws IOException {
+        return DavHttp.download(url(remotePath), null, authHeader, out);
+    }
+
+    private static boolean samePath(String a, String b) {
+        return trimSlash(a).equalsIgnoreCase(trimSlash(b));
+    }
+
+    private static String trimSlash(String p) {
+        String s = p == null ? "/" : p;
+        while (s.length() > 1 && s.endsWith("/")) {
+            s = s.substring(0, s.length() - 1);
+        }
+        return s;
+    }
+
+    /** 解析 PROPFIND 的 multistatus（用 XmlPullParser，避免各家的命名空间前缀差异）。 */
+    private java.util.List<Entry> parseMultiStatus(String xml) {
+        java.util.List<Entry> out = new java.util.ArrayList<>();
+        String path = null;
+        long size = -1;
+        long mtime = 0;
+        boolean dir = false;
+        boolean inResponse = false;
+        try {
+            org.xmlpull.v1.XmlPullParser p = android.util.Xml.newPullParser();
+            p.setInput(new java.io.StringReader(xml));
+            int ev = p.getEventType();
+            while (ev != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+                String name = p.getName();
+                if (ev == org.xmlpull.v1.XmlPullParser.START_TAG) {
+                    String tag = local(name);
+                    if ("response".equals(tag)) {
+                        inResponse = true;
+                        path = null;
+                        size = -1;
+                        mtime = 0;
+                        dir = false;
+                    } else if (inResponse) {
+                        if ("href".equals(tag)) {
+                            path = relativeOf(p.nextText());
+                        } else if ("getcontentlength".equals(tag)) {
+                            size = parseLong(p.nextText(), -1);
+                        } else if ("getlastmodified".equals(tag)) {
+                            mtime = parseHttpDate(p.nextText());
+                        } else if ("collection".equals(tag)) {
+                            dir = true;
+                        }
+                    }
+                } else if (ev == org.xmlpull.v1.XmlPullParser.END_TAG
+                        && "response".equals(local(name))) {
+                    if (inResponse && path != null && !path.isEmpty()) {
+                        out.add(new Entry(path, size, mtime, dir));
+                    }
+                    inResponse = false;
+                }
+                ev = p.next();
+            }
+        } catch (Throwable t) {
+            throw new IllegalStateException("解析目录响应失败：" + t, t);
+        }
+        return out;
+    }
+
+    private static String local(String tag) {
+        if (tag == null) {
+            return "";
+        }
+        int i = tag.indexOf(':');
+        return (i >= 0 ? tag.substring(i + 1) : tag).toLowerCase(java.util.Locale.US);
+    }
+
+    /** href → 相对 WebDAV 根的路径（去协议/主机、去根前缀、百分号解码）。 */
+    private String relativeOf(String href) {
+        String p = href == null ? "" : href.trim();
+        int scheme = p.indexOf("://");
+        if (scheme >= 0) {
+            int slash = p.indexOf('/', scheme + 3);
+            p = slash >= 0 ? p.substring(slash) : "/";
+        }
+        p = decode(p);
+        String base = basePath();
+        if (!base.isEmpty() && p.startsWith(base)) {
+            p = p.substring(base.length());
+        }
+        if (p.isEmpty()) {
+            p = "/";
+        }
+        if (!p.startsWith("/")) {
+            p = "/" + p;
+        }
+        return trimSlash(p);
+    }
+
+    private String basePath() {
+        try {
+            String f = new java.net.URL(baseUrl).getFile();
+            if (f == null) {
+                return "";
+            }
+            return trimSlash(f);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private static String decode(String s) {
+        try {
+            return java.net.URLDecoder.decode(s.replace("+", "%2B"), "UTF-8");
+        } catch (Throwable t) {
+            return s;
+        }
+    }
+
+    private static long parseLong(String s, long def) {
+        try {
+            return Long.parseLong(s == null ? "" : s.trim());
+        } catch (Throwable t) {
+            return def;
+        }
+    }
+
+    /** 解析 HTTP 日期（RFC1123），失败返回 0。 */
+    private static long parseHttpDate(String s) {
+        if (s == null || s.trim().isEmpty()) {
+            return 0;
+        }
+        try {
+            java.text.SimpleDateFormat f = new java.text.SimpleDateFormat(
+                    "EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US);
+            f.setTimeZone(java.util.TimeZone.getTimeZone("GMT"));
+            java.util.Date d = f.parse(s.trim());
+            return d == null ? 0 : d.getTime() / 1000L;
+        } catch (Throwable t) {
+            return 0;
+        }
     }
 }

@@ -20,8 +20,14 @@ public final class Ledger extends SQLiteOpenHelper {
     public static final int STATE_OK = 1;
     public static final int STATE_FAILED = 2;
 
+    /**
+     * files.remote 的前缀：这条本地媒体是「从云端下载下来的」。
+     * 上传引擎看到这个前缀就跳过，避免把自己下回来的文件又传回云端形成复制。
+     */
+    public static final String DOWN_PREFIX = "down:";
+
     private static final String DB = "ledger.db";
-    private static final int VERSION = 2;
+    private static final int VERSION = 3;
 
     /** 失败退避：第 1/2/3 次分别等 5 分钟 / 15 分钟 / 1 小时，之后每 6 小时。 */
     private static final long[] BACKOFF = {
@@ -56,6 +62,16 @@ public final class Ledger extends SQLiteOpenHelper {
                 "err TEXT," +
                 "tries INTEGER NOT NULL DEFAULT 0," +
                 "retry_at INTEGER NOT NULL DEFAULT 0)");
+        createDown(db);
+    }
+
+    private static void createDown(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS down(" +
+                "remote TEXT PRIMARY KEY," +
+                "size INTEGER NOT NULL," +
+                "mtime INTEGER NOT NULL," +
+                "path TEXT," +
+                "updated INTEGER NOT NULL)");
     }
 
     @Override
@@ -67,6 +83,12 @@ public final class Ledger extends SQLiteOpenHelper {
             }
             try {
                 db.execSQL("ALTER TABLE files ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0");
+            } catch (Throwable ignored) {
+            }
+        }
+        if (oldVersion < 3) {
+            try {
+                createDown(db);
             } catch (Throwable ignored) {
             }
         }
@@ -161,6 +183,59 @@ public final class Ledger extends SQLiteOpenHelper {
         try {
             getWritableDatabase().delete("files", "media_id=?",
                     new String[]{String.valueOf(mediaId)});
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 标记「这条本地媒体是从云端下载的」，上传引擎据此跳过。 */
+    public void markOwned(long mediaId, long size, long mtime, String remotePath) {
+        write(mediaId, size, mtime, DOWN_PREFIX + remotePath, STATE_OK, null, 0, 0);
+    }
+
+    public static boolean isOwned(Entry e) {
+        return e != null && e.state == STATE_OK
+                && e.remote != null && e.remote.startsWith(DOWN_PREFIX);
+    }
+
+    /** 这条远端路径是否已经下载过（size 与 mtime 都一样才算）。 */
+    public boolean downSeen(String remote, long size, long mtime) {
+        Cursor cur = null;
+        try {
+            cur = getReadableDatabase().query("down", new String[]{"size", "mtime"},
+                    "remote=?", new String[]{remote}, null, null, null);
+            if (cur.moveToFirst()) {
+                long s = cur.getLong(0);
+                long m = cur.getLong(1);
+                boolean same = (size <= 0 || s == size) && (mtime <= 0 || m == mtime);
+                return same;
+            }
+            return false;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            if (cur != null) {
+                cur.close();
+            }
+        }
+    }
+
+    /** 云端那份已经删掉了，下载记录也要清掉，否则同一路径再出现时会被当成「已下载」。 */
+    public void removeDown(String remote) {
+        try {
+            getWritableDatabase().delete("down", "remote=?", new String[]{remote});
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public void putDown(String remote, long size, long mtime, String localPath) {        ContentValues cv = new ContentValues();
+        cv.put("remote", remote);
+        cv.put("size", size);
+        cv.put("mtime", mtime);
+        cv.put("path", localPath);
+        cv.put("updated", System.currentTimeMillis());
+        try {
+            getWritableDatabase().insertWithOnConflict("down", null, cv,
+                    SQLiteDatabase.CONFLICT_REPLACE);
         } catch (Throwable ignored) {
         }
     }
