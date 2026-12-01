@@ -36,18 +36,14 @@ jobs:
         java-version: '21'
         cache: 'gradle'
 
-    - name: Set up Android SDK
-      uses: android-actions/setup-android@v3
-      with:
-        # 默认值是 "tools platform-tools"，但 SDK 里早就没有 tools 这个包了，
-        # 交给它装会直接 Failed to find package 'tools'，这里只让它装 platform-tools
-        packages: 'platform-tools'
-
-    - name: Install SDK 37 platform and build-tools
+    # SDK 不手动装：runner 自带 ANDROID_HOME 且已接受许可，
+    # 缺的 platforms;android-37.0 / build-tools;37.0.0 由 AGP 自己下载。
+    # 手动 sdkmanager 反而会踩坑：包名现在是 android-37.0（带小版本号），
+    # 写 android-37 会报 Failed to find package。
+    - name: Show Android SDK
       run: |
-        sdkmanager --install "platforms;android-37" "build-tools;37.0.0" \
-          || sdkmanager --channel=3 --install "platforms;android-37" "build-tools;37.0.0"
-        sdkmanager --list_installed | sed -n '1,40p'
+        echo "ANDROID_HOME=$ANDROID_HOME"
+        ls "$ANDROID_HOME/platforms" || true
 
     - name: Grant execute permission for gradlew
       run: chmod +x gradlew
@@ -70,6 +66,7 @@ jobs:
         GDAV_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
       run: |
         ./gradlew --no-daemon --stacktrace assembleRelease \
+          -Pandroid.builder.sdkDownload=true \
           -PverboseLogs=${{ inputs.verbose_logs }}
 
     - name: Get version info
