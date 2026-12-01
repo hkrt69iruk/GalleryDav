@@ -10,7 +10,7 @@ import android.os.Looper;
 import android.text.InputType;
 import android.util.AttributeSet;
 import android.util.DisplayMetrics;
-import android.util.Log;
+import com.muort.gallerydav.sync.Lg;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -69,10 +69,26 @@ final class SettingsInjector {
             "androidx.preference.Preference"
     };
 
+    /**
+     * 开关行优先用相册原生 COUISwitchPreference（右侧开关，与「共享图集」一致）。
+     *
+     * 顺序有讲究：Compat 版不会自己画卡片背景（COUISwitchPreference 的
+     * onBindViewHolder 会调 COUICardListHelper.setItemCardBackground，每个开关都变成
+     * 一张独立圆角卡片，和上下文字项拼不到一起），所以先用 Compat 版。
+     */
+    private static final String[] SWITCH_CLASSES = {
+            "com.coui.appcompat.preference.COUISwitchPreferenceCompat",
+            "com.coui.appcompat.preference.COUISwitchPreference",
+            "androidx.preference.SwitchPreferenceCompat",
+            "androidx.preference.SwitchPreference"
+    };
+
     private static volatile Class<?> clsPref;
     private static volatile Class<?> clsGroup;
     private static volatile Class<?> clsClickListener;
+    private static volatile Class<?> clsChangeListener;
     private static volatile String usedRowClass = "";
+    private static volatile String usedSwitchClass = "";
 
     /** 「同步模式」二次确认的时间窗。 */
     private static volatile long lastModeHint;
@@ -103,7 +119,7 @@ final class SettingsInjector {
         try {
             frag = Class.forName(FRAGMENT, false, cl);
         } catch (Throwable t) {
-            Log.w(GalleryDavEntry.TAG, "相册设置 Fragment 不存在: " + FRAGMENT);
+            Lg.w(GalleryDavEntry.TAG, "相册设置 Fragment 不存在: " + FRAGMENT);
             return 0;
         }
 
@@ -120,13 +136,13 @@ final class SettingsInjector {
                                 try {
                                     inject(chain.getThisObject());
                                 } catch (Throwable t) {
-                                    Log.e(GalleryDavEntry.TAG, "注入设置页失败", t);
+                                    Lg.e(GalleryDavEntry.TAG, "注入设置页失败", t);
                                 }
                                 return r;
                             });
                     hooked++;
                 } catch (Throwable t) {
-                    Log.e(GalleryDavEntry.TAG, "onCreatePreferences hook 失败", t);
+                    Lg.e(GalleryDavEntry.TAG, "onCreatePreferences hook 失败", t);
                 }
             } else if ("onResume".equals(m.getName()) && m.getParameterCount() == 0) {
                 try {
@@ -145,7 +161,7 @@ final class SettingsInjector {
                             });
                     hooked++;
                 } catch (Throwable t) {
-                    Log.e(GalleryDavEntry.TAG, "onResume hook 失败", t);
+                    Lg.e(GalleryDavEntry.TAG, "onResume hook 失败", t);
                 }
             } else if ("onPause".equals(m.getName()) && m.getParameterCount() == 0) {
                 try {
@@ -159,11 +175,11 @@ final class SettingsInjector {
                             });
                     hooked++;
                 } catch (Throwable t) {
-                    Log.e(GalleryDavEntry.TAG, "onPause hook 失败", t);
+                    Lg.e(GalleryDavEntry.TAG, "onPause hook 失败", t);
                 }
             }
         }
-        Log.i(GalleryDavEntry.TAG, "设置页 hook 数: " + hooked);
+        Lg.i(GalleryDavEntry.TAG, "设置页 hook 数: " + hooked);
         return hooked;
     }
 
@@ -242,83 +258,68 @@ final class SettingsInjector {
             summary(pRoot, cfg.root);
         }));
 
-        // --- 同步模式（语义对齐相册官方的「同步模式 / 备份模式」） ---
-        final Object pMode = row(ctx);
-        title(pMode, "同步模式");
-        key(pMode, K_MODE);
-        summary(pMode, modeText(cfg.syncMode));
-        click(ctx, pMode, () -> {
-            if (!cfg.syncMode) {
+        // --- 同步模式（语义对齐相册官方的「同步模式 / 备份模式」，原生开关样式） ---
+        final Object pMode = boolRow(ctx, "同步模式", K_MODE,
+                "本地删除会同步删除云端", cfg.syncMode);
+        bindBool(ctx, pMode, cfg.syncMode, value -> {
+            if (value && !cfg.syncMode) {
                 // 开启是破坏性动作：10 秒内再点一次才生效
                 long now = System.currentTimeMillis();
                 if (now - lastModeHint > 10_000L) {
                     lastModeHint = now;
                     toast(ctx, "再点一次确认开启：本地删除会直接删掉云端文件");
-                    return;
+                    return false;
                 }
                 lastModeHint = 0;
             }
-            cfg.syncMode = !cfg.syncMode;
-            Prefs.setSyncMode(ctx, cfg.syncMode);
-            summary(pMode, modeText(cfg.syncMode));
+            cfg.syncMode = value;
+            Prefs.setSyncMode(ctx, value);
+            toast(ctx, value ? "同步模式：本地删除会删云端" : "备份模式：云端只增不删");
+            return true;
         });
 
         // --- 下载云端新增（1.6.0） ---
-        final Object pDown = row(ctx);
-        title(pDown, "下载云端新增");
-        key(pDown, K_DOWN);
-        summary(pDown, cfg.download
-                ? "开（云端新文件会拉回相册 Pictures/GalleryDav）"
-                : "关（只上传，云端多出来的文件不会回来）");
-        click(ctx, pDown, () -> {
-            cfg.download = !cfg.download;
-            Prefs.setDownload(ctx, cfg.download);
-            summary(pDown, cfg.download
-                    ? "开（云端新文件会拉回相册 Pictures/GalleryDav）"
-                    : "关（只上传，云端多出来的文件不会回来）");
-            toast(ctx, cfg.download ? "下次同步会拉取云端新增" : "已关闭云端下载");
+        final Object pDown = boolRow(ctx, "下载云端新增", K_DOWN,
+                "拉取云端新增的图片和视频", cfg.download);
+        bindBool(ctx, pDown, cfg.download, value -> {
+            cfg.download = value;
+            Prefs.setDownload(ctx, value);
+            toast(ctx, value ? "已开启：下次同步会拉取云端新增" : "已关闭云端下载");
+            return true;
         });
 
         // --- 开关项 ---
-        final Object pWifi = row(ctx);
-        title(pWifi, "仅 Wi-Fi 上传");
-        key(pWifi, K_WIFI);
-        summary(pWifi, cfg.wifi ? "开" : "关");
-        click(ctx, pWifi, () -> {
-            cfg.wifi = !cfg.wifi;
+        final Object pWifi = boolRow(ctx, "仅 Wi-Fi 上传", K_WIFI,
+                "移动数据下不传输", cfg.wifi);
+        bindBool(ctx, pWifi, cfg.wifi, value -> {
+            cfg.wifi = value;
             cfg.save(ctx);
-            summary(pWifi, cfg.wifi ? "开" : "关");
+            return true;
         });
 
-        final Object pCharge = row(ctx);
-        title(pCharge, "仅充电时后台同步");
-        key(pCharge, K_CHARGE);
-        summary(pCharge, cfg.charge ? "开" : "关");
-        click(ctx, pCharge, () -> {
-            cfg.charge = !cfg.charge;
+        final Object pCharge = boolRow(ctx, "仅充电时后台同步", K_CHARGE,
+                "不充电时暂停后台同步", cfg.charge);
+        bindBool(ctx, pCharge, cfg.charge, value -> {
+            cfg.charge = value;
             cfg.save(ctx);
-            summary(pCharge, cfg.charge ? "开" : "关");
+            return true;
         });
 
-        final Object pVideo = row(ctx);
-        title(pVideo, "包含视频");
-        key(pVideo, K_VIDEO);
-        summary(pVideo, cfg.videos ? "开" : "关");
-        click(ctx, pVideo, () -> {
-            cfg.videos = !cfg.videos;
+        final Object pVideo = boolRow(ctx, "包含视频", K_VIDEO,
+                "视频也参与同步", cfg.videos);
+        bindBool(ctx, pVideo, cfg.videos, value -> {
+            cfg.videos = value;
             cfg.save(ctx);
-            summary(pVideo, cfg.videos ? "开" : "关");
+            return true;
         });
 
-        final Object pAuto = row(ctx);
-        title(pAuto, "自动同步");
-        key(pAuto, K_AUTO);
-        summary(pAuto, cfg.enabled ? "开" : "关");
-        click(ctx, pAuto, () -> {
-            cfg.enabled = !cfg.enabled;
+        final Object pAuto = boolRow(ctx, "自动同步", K_AUTO,
+                "拍照或保存后自动上传", cfg.enabled);
+        bindBool(ctx, pAuto, cfg.enabled, value -> {
+            cfg.enabled = value;
             cfg.save(ctx);
-            summary(pAuto, cfg.enabled ? "开" : "关");
-            toast(ctx, cfg.enabled ? "自动同步已开启" : "自动同步已关闭");
+            toast(ctx, value ? "自动同步已开启" : "自动同步已关闭");
+            return true;
         });
 
         // --- 操作项 ---
@@ -446,8 +447,8 @@ final class SettingsInjector {
         }
         Diag.log(ctx, "prefs", "insertAt=" + at + " tail=" + tail.size() + "\n" + treeDump(screen));
         startTicker();
-        Log.i(GalleryDavEntry.TAG, "已注入 WebDAV 配置（11 项，样式=" + usedRowClass
-                + "，位置=" + at + "，尾部占位=" + tail.size() + "）");
+        Lg.i(GalleryDavEntry.TAG, "已注入 WebDAV 配置（14 项，样式=" + usedRowClass
+                + "/" + usedSwitchClass + "，位置=" + at + "，尾部占位=" + tail.size() + "）");
     }
 
     // ======================= 「上次同步」实时刷新 =======================
@@ -547,8 +548,146 @@ final class SettingsInjector {
         return null;
     }
 
-    private static Object category(Context ctx) {
-        Object o = tryNew("com.coui.appcompat.preference.COUIPreferenceCategory", ctx);
+    /** 相册原生开关行（COUISwitchPreference），拿不到就退回两行式。 */
+    private static Object boolRow(Context ctx, String title0, String key0, String desc, boolean initial) {
+        Object o = switchRow(ctx);
+        boolean sw = o != null;
+        if (o == null) {
+            o = row(ctx);
+        }
+        if (o == null) {
+            return null;
+        }
+        if (sw) {
+            // 关键：绝不能让它自己去 SharedPreferences 读写。
+            // 相册设置页的默认 prefs 里同名字段可能是 String，
+            // TwoStatePreference.setChecked → getPersistedBoolean 会 ClassCastException 直接把相册打崩。
+            setPersistent(o, false);
+        }
+        title(o, title0);
+        key(o, key0);
+        summary(o, sw ? desc : (initial ? "开" : "关"));
+        return o;
+    }
+
+    private static void setPersistent(Object pref, boolean persistent) {
+        try {
+            pref.getClass().getMethod("setPersistent", boolean.class).invoke(pref, persistent);
+        } catch (Throwable t) {
+            // 退路：直接改字段，避免个别版本没有公开方法
+            try {
+                java.lang.reflect.Field f = null;
+                Class<?> c = pref.getClass();
+                while (c != null && f == null) {
+                    try {
+                        f = c.getDeclaredField("mPersistent");
+                    } catch (NoSuchFieldException ignored) {
+                        c = c.getSuperclass();
+                    }
+                }
+                if (f != null) {
+                    f.setAccessible(true);
+                    f.setBoolean(pref, persistent);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private interface BoolAction {
+        /** 返回 true 表示接受这次切换（开关自行翻转），false 保持原状。 */
+        boolean onToggle(boolean next);
+    }
+
+    private static void bindBool(final Context ctx, final Object pref, final boolean initial,
+                                 final BoolAction action) {
+        if (pref == null) {
+            return;
+        }
+        if (isSwitchRow(pref)) {
+            checked(pref, initial);
+            Object listener = newSwitchListener(ctx, action);
+            if (listener != null) {
+                try {
+                    pref.getClass().getMethod("setOnPreferenceChangeListener", clsChangeListener)
+                            .invoke(pref, listener);
+                } catch (Throwable t) {
+                    Lg.e(GalleryDavEntry.TAG, "绑定开关失败", t);
+                }
+            }
+            return;
+        }
+        // 退路：两行式，点一下翻转
+        final boolean[] cur = {initial};
+        click(ctx, pref, () -> {
+            boolean next = !cur[0];
+            if (action.onToggle(next)) {
+                cur[0] = next;
+                summary(pref, next ? "开" : "关");
+            }
+        });
+    }
+
+    private static Object newSwitchListener(final Context ctx, final BoolAction action) {
+        if (clsChangeListener == null) {
+            return null;
+        }
+        try {
+            return Proxy.newProxyInstance(clsChangeListener.getClassLoader(),
+                    new Class<?>[]{clsChangeListener},
+                    (proxy, method, args) -> {
+                        if (!"onPreferenceChange".equals(method.getName())) {
+                            return null;
+                        }
+                        boolean next = args != null && args.length > 1
+                                && Boolean.TRUE.equals(args[1]);
+                        try {
+                            boolean ok = action.onToggle(next);
+                            // 开关自带触摸处理，不会走 OnPreferenceClickListener，
+                            // 这里补一次选中态复位，否则点过的行会一直灰着
+                            clearSelection(ctx);
+                            return ok;
+                        } catch (Throwable t) {
+                            Lg.e(GalleryDavEntry.TAG, "开关动作异常", t);
+                            return Boolean.FALSE;
+                        }
+                    });
+        } catch (Throwable t) {
+            Lg.e(GalleryDavEntry.TAG, "创建开关监听失败", t);
+            return null;
+        }
+    }
+
+    private static boolean isSwitchRow(Object pref) {
+        try {
+            pref.getClass().getMethod("setChecked", boolean.class);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static void checked(Object pref, boolean v) {
+        try {
+            pref.getClass().getMethod("setChecked", boolean.class).invoke(pref, v);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static Object switchRow(Context ctx) {
+        for (String cn : SWITCH_CLASSES) {
+            Object o = tryNew(cn, ctx);
+            if (o != null) {
+                if (usedSwitchClass.isEmpty()) {
+                    usedSwitchClass = cn;
+                }
+                return o;
+            }
+        }
+        return null;
+    }
+
+    private static Object category(Context ctx) {        Object o = tryNew("com.coui.appcompat.preference.COUIPreferenceCategory", ctx);
         if (o != null) {
             return o;
         }
@@ -582,6 +721,12 @@ final class SettingsInjector {
         clsPref = Class.forName("androidx.preference.Preference", false, cl);
         clsGroup = Class.forName("androidx.preference.PreferenceGroup", false, cl);
         clsClickListener = Class.forName("androidx.preference.Preference$OnPreferenceClickListener", false, cl);
+        try {
+            clsChangeListener = Class.forName(
+                    "androidx.preference.Preference$OnPreferenceChangeListener", false, cl);
+        } catch (Throwable ignored) {
+            clsChangeListener = null;
+        }
     }
 
     private static Object screenOf(Object fragment) throws Exception {
@@ -668,7 +813,7 @@ final class SettingsInjector {
             try {
                 add(screen, p);
             } catch (Throwable t) {
-                Log.e(GalleryDavEntry.TAG, "重新挂载设置项失败", t);
+                Lg.e(GalleryDavEntry.TAG, "重新挂载设置项失败", t);
             }
         }
     }
@@ -751,7 +896,7 @@ final class SettingsInjector {
                             try {
                                 action.run();
                             } catch (Throwable t) {
-                                Log.e(GalleryDavEntry.TAG, "设置项动作异常", t);
+                                Lg.e(GalleryDavEntry.TAG, "设置项动作异常", t);
                             }
                             clearSelection(ctx);
                             return Boolean.TRUE;
@@ -761,7 +906,7 @@ final class SettingsInjector {
             pref.getClass().getMethod("setOnPreferenceClickListener", clsClickListener)
                     .invoke(pref, listener);
         } catch (Throwable t) {
-            Log.e(GalleryDavEntry.TAG, "绑定点击事件失败", t);
+            Lg.e(GalleryDavEntry.TAG, "绑定点击事件失败", t);
         }
     }
 

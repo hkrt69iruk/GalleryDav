@@ -1,7 +1,6 @@
 package com.muort.gallerydav.sync;
 
 import android.content.Context;
-import android.util.Log;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -15,6 +14,9 @@ import java.util.Locale;
  *
  * 相册进程有 MANAGE_EXTERNAL_STORAGE，所以能直接落盘到公共目录，
  * 出问题时不用 adb 也能把现场捞出来看。
+ *
+ * 只在测试包（-PverboseLogs=true）里生效；正式发布版整个方法直接返回，
+ * 既不写文件也不进 logcat。
  */
 public final class Diag {
 
@@ -30,12 +32,12 @@ public final class Diag {
     }
 
     public static void log(Context c, String tag, String text) {
+        if (!Lg.on()) {
+            return;
+        }
         String line = "[" + new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date())
                 + "] " + tag + "\n" + (text == null ? "" : text) + "\n";
-        try {
-            Log.i(TAG, tag + " " + text);
-        } catch (Throwable ignored) {
-        }
+        Lg.i(TAG, tag + " " + text);
         byte[] bytes = line.getBytes(StandardCharsets.UTF_8);
         for (String p : PATHS) {
             if (write(new File(p), bytes)) {

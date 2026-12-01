@@ -26,8 +26,18 @@ android {
         applicationId = "com.muort.gallerydav"
         minSdk = 29
         targetSdk = 37
-        versionCode = 165
-        versionName = "1.6.5"
+        versionCode = 169
+        versionName = "1.6.9"
+        // 发布版默认关日志；要抓现场就 -PverboseLogs=true 打一个测试包（签名不变，可覆盖安装）
+        buildConfigField(
+            "boolean",
+            "VERBOSE_LOGS",
+            providers.gradleProperty("verboseLogs").getOrElse("false")
+        )
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     signingConfigs {

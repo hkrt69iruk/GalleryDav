@@ -59,7 +59,7 @@ public final class SyncEngine {
         r.total = scan.count;
         Diag.log(context, "scan(视频=" + Prefs.includeVideos(context) + ")", MediaScanner.lastDiag());
         if (r.total == 0) {
-            r.message = "没有可同步的媒体（MediaStore 返回 0 条，诊断见 Download/gdav-debug.txt）";
+            r.message = "没有可同步的媒体（MediaStore 返回 0 条）";
             return r;
         }
 

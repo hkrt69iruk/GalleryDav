@@ -3,7 +3,7 @@ package com.muort.gallerydav.xposed;
 import android.app.Application;
 import android.content.Context;
 import android.content.ContextWrapper;
-import android.util.Log;
+import com.muort.gallerydav.sync.Lg;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -65,7 +65,7 @@ public class GalleryDavEntry extends XposedModule {
         }
         Method attach = findAttachMethod();
         if (attach == null) {
-            Log.e(TAG, "找不到 Application.attach(Context)");
+            Lg.e(TAG, "找不到 Application.attach(Context)");
             return;
         }
         try {
@@ -82,12 +82,12 @@ public class GalleryDavEntry extends XposedModule {
                                 onApplicationReady(ctx);
                             }
                         } catch (Throwable t) {
-                            Log.e(TAG, "attach 回调异常", t);
+                            Lg.e(TAG, "attach 回调异常", t);
                         }
                         return result;
                     });
         } catch (Throwable t) {
-            Log.e(TAG, "挂钩 Application.attach 失败", t);
+            Lg.e(TAG, "挂钩 Application.attach 失败", t);
             attachHooked.set(false);
         }
     }
@@ -118,13 +118,13 @@ public class GalleryDavEntry extends XposedModule {
             appLoader = ctx.getClassLoader();
         }
         boolean mainProcess = isMainProcess();
-        Log.i(TAG, "Application ready, mainProcess=" + mainProcess);
+        Lg.i(TAG, "Application ready, mainProcess=" + mainProcess);
         installBusinessHooks(ctx.getClassLoader(), ctx);
         if (mainProcess) {
             try {
                 com.muort.gallerydav.sync.SyncDaemon.start(ctx);
             } catch (Throwable t) {
-                Log.e(TAG, "启动同步守护线程失败", t);
+                Lg.e(TAG, "启动同步守护线程失败", t);
             }
         }
     }
@@ -152,14 +152,14 @@ public class GalleryDavEntry extends XposedModule {
         try {
             hookCount += SettingsInjector.install(this, loader);
         } catch (Throwable t) {
-            Log.e(TAG, "设置页注入失败", t);
+            Lg.e(TAG, "设置页注入失败", t);
         }
         try {
             hookCount += CloudSyncProbe.install(this, loader);
         } catch (Throwable t) {
-            Log.e(TAG, "云同步探针挂载失败", t);
+            Lg.e(TAG, "云同步探针挂载失败", t);
         }
-        Log.i(TAG, "已安装 hook 数: " + hookCount);
+        Lg.i(TAG, "已安装 hook 数: " + hookCount);
     }
 
     public int currentHookCount() {

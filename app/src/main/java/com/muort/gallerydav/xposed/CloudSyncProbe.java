@@ -1,6 +1,6 @@
 package com.muort.gallerydav.xposed;
 
-import android.util.Log;
+import com.muort.gallerydav.sync.Lg;
 
 import java.lang.reflect.Executable;
 import java.lang.reflect.Field;
@@ -39,7 +39,7 @@ final class CloudSyncProbe {
         try {
             mgr = Class.forName(MGR, false, cl);
         } catch (Throwable t) {
-            Log.w(GalleryDavEntry.TAG, "未找到 CloudSyncManager，方案 A 探针跳过");
+            Lg.w(GalleryDavEntry.TAG, "未找到 CloudSyncManager，方案 A 探针跳过");
             return 0;
         }
         try {
@@ -66,9 +66,9 @@ final class CloudSyncProbe {
                             return chain.proceed();
                         });
                 n++;
-                Log.i(GalleryDavEntry.TAG, "云同步探针已挂: " + m);
+                Lg.i(GalleryDavEntry.TAG, "云同步探针已挂: " + m);
             } catch (Throwable t) {
-                Log.e(GalleryDavEntry.TAG, "云同步探针挂载失败: " + m, t);
+                Lg.e(GalleryDavEntry.TAG, "云同步探针挂载失败: " + m, t);
             }
         }
         return n;
@@ -97,7 +97,7 @@ final class CloudSyncProbe {
                 sb.append("arg").append(i).append('=').append(brief(arg)).append(' ');
             }
         }
-        Log.i(GalleryDavEntry.TAG, sb.toString());
+        Lg.i(GalleryDavEntry.TAG, sb.toString());
     }
 
     private static void appendFile(StringBuilder sb, Object file) {
@@ -148,7 +148,7 @@ final class CloudSyncProbe {
                 } catch (Throwable ignored) {
                 }
             }
-            Log.i(GalleryDavEntry.TAG, sb.toString());
+            Lg.i(GalleryDavEntry.TAG, sb.toString());
         } catch (Throwable ignored) {
         }
     }
