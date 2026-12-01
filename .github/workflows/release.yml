@@ -1,0 +1,212 @@
+name: Build and Release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: '版本标签（例如: v1.7.0，必须与 app/build.gradle.kts 的 versionName 一致）'
+        required: true
+        type: string
+      prerelease:
+        description: '标记为预发布（测试包可以勾上）'
+        required: false
+        default: false
+        type: boolean
+      verbose_logs:
+        description: '打开诊断日志（-PverboseLogs=true，仅测试用）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v5
+
+    - name: Set up JDK 21
+      uses: actions/setup-java@v5
+      with:
+        distribution: 'temurin'
+        java-version: '21'
+        cache: 'gradle'
+
+    - name: Set up Android SDK
+      uses: android-actions/setup-android@v3
+
+    - name: Install SDK 37 platform and build-tools
+      run: |
+        yes | sdkmanager --licenses > /dev/null || true
+        sdkmanager "platforms;android-37" "build-tools;37.0.0"
+
+    - name: Grant execute permission for gradlew
+      run: chmod +x gradlew
+
+    - name: Decode Keystore
+      env:
+        KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      run: |
+        if [ -z "$KEYSTORE_BASE64" ]; then
+          echo "::error::缺少 secrets.KEYSTORE_BASE64"
+          exit 1
+        fi
+        echo "$KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/app/keystore.jks"
+
+    - name: Build Release APK
+      env:
+        GDAV_KEYSTORE_FILE: ${{ github.workspace }}/app/keystore.jks
+        GDAV_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        GDAV_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        GDAV_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      run: |
+        ./gradlew --no-daemon --stacktrace assembleRelease \
+          -PverboseLogs=${{ inputs.verbose_logs }}
+
+    - name: Get version info
+      id: version
+      run: |
+        VERSION_NAME=$(grep -m1 'versionName' app/build.gradle.kts | awk -F'"' '{print $2}')
+        VERSION_CODE=$(grep -m1 'versionCode' app/build.gradle.kts | awk -F'=' '{print $2}' | tr -d ' ')
+        TAG="${{ inputs.version_tag }}"
+        EXPECTED="${TAG#v}"
+
+        echo "version_name=$VERSION_NAME" >> $GITHUB_OUTPUT
+        echo "version_code=$VERSION_CODE" >> $GITHUB_OUTPUT
+        echo "tag_name=$TAG" >> $GITHUB_OUTPUT
+        echo "apk_name=GalleryDav-${EXPECTED}.apk" >> $GITHUB_OUTPUT
+
+        if [ "$VERSION_NAME" != "$EXPECTED" ]; then
+          echo "::error::标签 $TAG 与 app/build.gradle.kts 里的 versionName $VERSION_NAME 不一致，请先改版本号再发"
+          exit 1
+        fi
+        echo "版本校验通过: $VERSION_NAME ($VERSION_CODE)"
+
+    - name: Rename APK
+      run: |
+        mv app/build/outputs/apk/release/app-release.apk \
+           "app/build/outputs/apk/release/${{ steps.version.outputs.apk_name }}"
+        ls -l app/build/outputs/apk/release/
+
+    - name: Verify APK signature and content
+      run: |
+        APK="app/build/outputs/apk/release/${{ steps.version.outputs.apk_name }}"
+        "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$APK"
+        # 模块必须带着 xposed 元数据，否则 LSPosed 认不出来
+        unzip -l "$APK" | grep -E 'META-INF/xposed/(module.prop|scope.list|java_init.list)'
+
+    - name: Prepare Release Notes
+      id: release_notes
+      run: |
+        TAG_NAME="${{ steps.version.outputs.tag_name }}"
+        RELEASE_NOTES_FILE="RELEASE_NOTES_${TAG_NAME}.md"
+
+        if [ -f "$RELEASE_NOTES_FILE" ]; then
+          echo "使用 $RELEASE_NOTES_FILE 作为发布说明"
+          cp "$RELEASE_NOTES_FILE" release_notes.md
+        else
+          echo "未找到 $RELEASE_NOTES_FILE，使用默认模板"
+          {
+            echo "## 相册 WebDAV 同步 ${TAG_NAME}"
+            echo ""
+            echo "### 下载"
+            echo "点下方 APK 安装（已签名）。装完记得在 LSPosed 里启用模块，作用域勾上「相册」，然后强制停止相册。"
+            echo ""
+            echo "### 安装要求"
+            echo "- 模块：LSPosed 或 Vector（libxposed API 102）"
+            echo "- 相册：com.coloros.gallery3d（ColorOS 国行，OPPO / 一加通用）"
+            echo "- 系统：Android 10 (API 29) 及以上"
+            echo ""
+            echo "### 说明"
+            echo "- 模块没有启动界面，配置在「相册 → 设置」里。"
+            echo "- 本版本为发布版，不写日志、不产生调试文件。"
+          } > release_notes.md
+        fi
+
+    - name: Create Release and Upload APK
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        TAG_NAME="${{ steps.version.outputs.tag_name }}"
+        APK_FILE="app/build/outputs/apk/release/${{ steps.version.outputs.apk_name }}"
+
+        # 1. 删旧 release（存在才删）
+        if gh release view "$TAG_NAME" > /dev/null 2>&1; then
+          echo "Release $TAG_NAME 已存在，先删除"
+          gh release delete "$TAG_NAME" --yes
+        fi
+
+        # 2. 删旧 tag（re-run 时避免 tag 已存在导致推送失败）
+        gh api "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG_NAME}" -X DELETE 2>/dev/null || true
+        git tag -d "$TAG_NAME" 2>/dev/null || true
+
+        # 3. 打 annotated tag：源码包时间戳取 tagger date，跟 APK 上传时间对齐
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git tag -a "$TAG_NAME" -m "Release $TAG_NAME"
+        git push origin "$TAG_NAME"
+        sleep 5
+
+        # 4. 创建 release
+        EXTRA_ARGS=""
+        if [ "${{ inputs.prerelease }}" = "true" ]; then
+          EXTRA_ARGS="--prerelease"
+        fi
+        gh release create "$TAG_NAME" \
+          "$APK_FILE" \
+          --title "$TAG_NAME" \
+          --notes-file release_notes.md \
+          $EXTRA_ARGS
+        echo "Release $TAG_NAME 已发布"
+
+    - name: Send APK to Telegram
+      if: success()
+      env:
+        TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        TELEGRAM_TOPIC_ID: ${{ secrets.TELEGRAM_TOPIC_ID }}
+      run: |
+        if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+          echo "未配置 Telegram 相关 secrets，跳过推送"
+          exit 0
+        fi
+
+        TAG_NAME="${{ steps.version.outputs.tag_name }}"
+        APK_FILE="app/build/outputs/apk/release/${{ steps.version.outputs.apk_name }}"
+        RELEASE_NOTES_FILE="RELEASE_NOTES_${TAG_NAME}.md"
+        RELEASE_URL="${{ github.server_url }}/${{ github.repository }}/releases/tag/${TAG_NAME}"
+
+        if [ -f "$RELEASE_NOTES_FILE" ] && [ -s "$RELEASE_NOTES_FILE" ]; then
+          CAPTION=$(sed -E \
+            -e 's/^## \*\*(.+)\*\*$/<b>\1<\/b>/' \
+            -e 's/^#### (.+)$/<b>\1<\/b>/' \
+            -e 's/^- (.+)$/• \1/' \
+            -e 's/\*\*(.+?)\*\*/<b>\1<\/b>/g' \
+            "$RELEASE_NOTES_FILE")
+          if [ ${#CAPTION} -gt 900 ]; then
+            CAPTION=$(printf '%s\n\n%s' "${CAPTION:0:900}..." "<a href=\"${RELEASE_URL}\">查看完整更新说明</a>")
+          fi
+        else
+          CAPTION=$(printf '%s\n%s' \
+            "相册 WebDAV 同步 ${TAG_NAME} 已发布" \
+            "<a href=\"${RELEASE_URL}\">${RELEASE_URL}</a>")
+        fi
+
+        if [ -n "$TELEGRAM_TOPIC_ID" ]; then
+          curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
+            -F "chat_id=${TELEGRAM_CHAT_ID}" \
+            -F "message_thread_id=${TELEGRAM_TOPIC_ID}" \
+            -F "document=@${APK_FILE}" \
+            --form-string "caption=${CAPTION}" \
+            -F "parse_mode=HTML"
+        else
+          curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
+            -F "chat_id=${TELEGRAM_CHAT_ID}" \
+            -F "document=@${APK_FILE}" \
+            --form-string "caption=${CAPTION}" \
+            -F "parse_mode=HTML"
+        fi

@@ -44,8 +44,38 @@ import io.github.libxposed.api.XposedModule;
  */
 final class SettingsInjector {
 
-    private static final String FRAGMENT =
-            "com.oplus.gallery.settingpage.SettingsActivity$SettingFragment";
+    /**
+     * 相册设置页 Fragment 的候选类名。
+     *
+     * 第一个是 17.24.84 实测的类；后面几个是同名变体，OPPO 换版本时偶尔会把
+     * SettingFragment / SettingsFragment、SettingsActivity / SettingActivity 改一改，
+     * 全挂上也无所谓：真正注入时用 CAT_KEY 去重，只会注入一次。
+     *
+     * 万一全都对不上，install() 还有一层「挂 androidx/COUI 基类 + 按内容识别」的兜底。
+     */
+    private static final String[] FRAGMENTS = {
+            "com.oplus.gallery.settingpage.SettingsActivity$SettingFragment",
+            "com.oplus.gallery.settingpage.SettingsActivity$SettingsFragment",
+            "com.oplus.gallery.settingpage.SettingActivity$SettingFragment",
+            "com.oplus.gallery.settingpage.SettingsFragment",
+            "com.oplus.gallery.settingpage.SettingFragment"
+    };
+
+    /** 基类兜底：子类重写 onCreatePreferences 时一定会 super 上来，钩基类能把新类名也兜住。 */
+    private static final String[] BASE_FRAGMENTS = {
+            "com.coui.appcompat.preference.COUIPreferenceFragment",
+            "androidx.preference.PreferenceFragmentCompat"
+    };
+
+    /** 主设置页的身份特征（相册自己的分类 key，比标题文案稳）。 */
+    private static final String[] MAIN_KEYS = {
+            "pref_category_key_browser",
+            "pref_category_key_sending",
+            "pref_category_key_cloud_sync"
+    };
+
+    /** 找不到 key 时按标题认，插到「浏览」这一组之前。 */
+    private static final String[] ANCHOR_TITLES = {"浏览", "同步与传输", "云服务"};
 
     private static final String CAT_KEY = "gdav_category";
     private static final String K_URL = "gdav_url";
@@ -63,24 +93,24 @@ final class SettingsInjector {
     private static final String K_STATUS = "gdav_status";
     private static final String K_STATUS_DOWN = "gdav_status_down";
 
-    /** 两行式（标题 + 值）优先，右侧带值的 COUIMenuPreference 一律不用，避免长 URL 撑破屏幕。 */
-    private static final String[] ROW_CLASSES = {
-            "com.coui.appcompat.preference.COUIPreference",
-            "androidx.preference.Preference"
+    /** COUI 控件包名。ColorOS 大版本换过包名，按顺序试，末了的 androidx 一定在。 */
+    private static final String[] COUI_PKGS = {
+            "com.coui.appcompat.preference.",
+            "com.oplus.coui.appcompat.preference.",
+            "com.oplus.appcompat.preference."
     };
 
+    /** 两行式（标题 + 值）优先，右侧带值的 COUIMenuPreference 一律不用，避免长 URL 撑破屏幕。 */
+    private static final String[] ROW_SIMPLE = {"COUIPreference"};
+
     /**
-     * 开关行优先用相册原生 COUISwitchPreference（右侧开关，与「共享图集」一致）。
-     *
-     * 顺序有讲究：Compat 版不会自己画卡片背景（COUISwitchPreference 的
-     * onBindViewHolder 会调 COUICardListHelper.setItemCardBackground，每个开关都变成
-     * 一张独立圆角卡片，和上下文字项拼不到一起），所以先用 Compat 版。
+     * 开关行：Compat 版不会自己画卡片背景（非 Compat 的 onBindViewHolder 会调
+     * COUICardListHelper.setItemCardBackground，每个开关都变成一张独立圆角卡片，
+     * 和上下文字项拼不到一起），所以 Compat 优先。
      */
-    private static final String[] SWITCH_CLASSES = {
-            "com.coui.appcompat.preference.COUISwitchPreferenceCompat",
-            "com.coui.appcompat.preference.COUISwitchPreference",
-            "androidx.preference.SwitchPreferenceCompat",
-            "androidx.preference.SwitchPreference"
+    private static final String[] SWITCH_SIMPLE = {
+            "COUISwitchPreferenceCompat",
+            "COUISwitchPreference"
     };
 
     private static volatile Class<?> clsPref;
@@ -89,6 +119,7 @@ final class SettingsInjector {
     private static volatile Class<?> clsChangeListener;
     private static volatile String usedRowClass = "";
     private static volatile String usedSwitchClass = "";
+    private static volatile String verCache;
 
     /** 「同步模式」二次确认的时间窗。 */
     private static volatile long lastModeHint;
@@ -115,14 +146,36 @@ final class SettingsInjector {
     }
 
     static int install(XposedModule module, ClassLoader cl) {
-        Class<?> frag;
-        try {
-            frag = Class.forName(FRAGMENT, false, cl);
-        } catch (Throwable t) {
-            Lg.w(GalleryDavEntry.TAG, "相册设置 Fragment 不存在: " + FRAGMENT);
-            return 0;
+        int hooked = 0;
+        for (String name : FRAGMENTS) {
+            Class<?> frag;
+            try {
+                frag = Class.forName(name, false, cl);
+            } catch (Throwable t) {
+                continue;
+            }
+            hooked += hookFragment(module, frag, name);
+            break;
         }
+        if (hooked == 0) {
+            // 类名全变了的兜底：挂基类，靠内容识别决定注不注
+            for (String name : BASE_FRAGMENTS) {
+                Class<?> base;
+                try {
+                    base = Class.forName(name, false, cl);
+                } catch (Throwable t) {
+                    continue;
+                }
+                hooked += hookFragment(module, base, name + "（基类兜底）");
+                break;
+            }
+        }
+        Lg.i(GalleryDavEntry.TAG, "设置页 hook 数: " + hooked);
+        return hooked;
+    }
 
+    /** 在一个类上挂 onCreatePreferences / onResume / onPause，返回挂上的个数。 */
+    private static int hookFragment(XposedModule module, Class<?> frag, String label) {
         int hooked = 0;
         for (Method m : frag.getDeclaredMethods()) {
             if ("onCreatePreferences".equals(m.getName()) && m.getParameterCount() == 2) {
@@ -153,8 +206,10 @@ final class SettingsInjector {
                             .intercept(chain -> {
                                 Object r = chain.proceed();
                                 try {
-                                    refreshStatus(chain.getThisObject());
-                                    startTicker();
+                                    if (isOurs(chain.getThisObject())) {
+                                        refreshStatus(chain.getThisObject());
+                                        startTicker();
+                                    }
                                 } catch (Throwable ignored) {
                                 }
                                 return r;
@@ -179,8 +234,18 @@ final class SettingsInjector {
                 }
             }
         }
-        Lg.i(GalleryDavEntry.TAG, "设置页 hook 数: " + hooked);
+        Lg.i(GalleryDavEntry.TAG, "设置页 hook 目标: " + label + " → " + hooked + " 个方法");
         return hooked;
+    }
+
+    /** 这个 Fragment 的页面上已经有我们的分组，才需要刷新状态行。 */
+    private static boolean isOurs(Object fragment) {
+        try {
+            Object screen = screenOf(fragment);
+            return screen != null && find(screen, CAT_KEY) != null;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     // ======================= 注入 =======================
@@ -201,6 +266,9 @@ final class SettingsInjector {
 
         ensureClasses(fragment.getClass().getClassLoader());
         if (find(screen, CAT_KEY) != null) {
+            return;
+        }
+        if (!shouldInject(fragment, screen)) {
             return;
         }
 
@@ -403,8 +471,9 @@ final class SettingsInjector {
         // 反过来（先塞子项再挂分组）会直接抛异常，整块就消失了。
         Object[] rows = {pUrl, pUser, pPass, pRoot, pMode, pDown, pWifi, pCharge, pVideo, pAuto, pSync, pProbe, pStatus, pStatusDown};
 
-        // 位置：插到「浏览」分组之前，也就是「同步与传输」后面，比挂在页面最底部合理。
-        int at = indexOfTitled(screen, "浏览");
+        // 位置：优先按相册自己的分类 key 定位（比标题文案稳），插到「浏览」分组之前，
+        // 也就是「同步与传输」后面，比挂在页面最底部合理。
+        int at = anchorIndex(screen);
         // 页面末尾常挂无标题的空白占位项（给列表底部留白），排在它后面会多出一大块空白，
         // 所以追加到底部时先把这些占位项摘走，插完再挂回去。
         java.util.List<Object> tail = new java.util.ArrayList<>();
@@ -447,8 +516,23 @@ final class SettingsInjector {
         }
         Diag.log(ctx, "prefs", "insertAt=" + at + " tail=" + tail.size() + "\n" + treeDump(screen));
         startTicker();
-        Lg.i(GalleryDavEntry.TAG, "已注入 WebDAV 配置（14 项，样式=" + usedRowClass
-                + "/" + usedSwitchClass + "，位置=" + at + "，尾部占位=" + tail.size() + "）");
+        Lg.i(GalleryDavEntry.TAG, "相册 " + galleryVersion(ctx) + " 已注入 WebDAV 配置（14 项，样式="
+                + usedRowClass + "/" + usedSwitchClass + "，位置=" + at + "，尾部占位=" + tail.size() + "）");
+    }
+
+    /** 相册版本号，只用于诊断日志；随便失败都不能影响注入。 */
+    private static String galleryVersion(Context ctx) {
+        String v = verCache;
+        if (v != null) {
+            return v;
+        }
+        try {
+            v = ctx.getPackageManager().getPackageInfo("com.coloros.gallery3d", 0).versionName;
+        } catch (Throwable t) {
+            v = "?";
+        }
+        verCache = v;
+        return v;
     }
 
     // ======================= 「上次同步」实时刷新 =======================
@@ -536,12 +620,27 @@ final class SettingsInjector {
     // ======================= 构造设置项（两行式） =======================
 
     private static Object row(Context ctx) {
-        for (String cn : ROW_CLASSES) {
-            Object o = tryNew(cn, ctx);
+        for (String simple : ROW_SIMPLE) {
+            Object o = tryCoui(simple, ctx);
             if (o != null) {
                 if (usedRowClass.isEmpty()) {
-                    usedRowClass = cn;
+                    usedRowClass = o.getClass().getName();
                 }
+                return o;
+            }
+        }
+        Object o = tryNew("androidx.preference.Preference", ctx);
+        if (o != null && usedRowClass.isEmpty()) {
+            usedRowClass = "androidx.preference.Preference";
+        }
+        return o;
+    }
+
+    /** 按 COUI 的几个包名依次找类；全部不存在返回 null。 */
+    private static Object tryCoui(String simple, Context ctx) {
+        for (String pkg : COUI_PKGS) {
+            Object o = tryNew(pkg + simple, ctx);
+            if (o != null) {
                 return o;
             }
         }
@@ -675,7 +774,17 @@ final class SettingsInjector {
     }
 
     private static Object switchRow(Context ctx) {
-        for (String cn : SWITCH_CLASSES) {
+        for (String simple : SWITCH_SIMPLE) {
+            Object o = tryCoui(simple, ctx);
+            if (o != null) {
+                if (usedSwitchClass.isEmpty()) {
+                    usedSwitchClass = o.getClass().getName();
+                }
+                return o;
+            }
+        }
+        for (String cn : new String[]{"androidx.preference.SwitchPreferenceCompat",
+                "androidx.preference.SwitchPreference"}) {
             Object o = tryNew(cn, ctx);
             if (o != null) {
                 if (usedSwitchClass.isEmpty()) {
@@ -687,7 +796,8 @@ final class SettingsInjector {
         return null;
     }
 
-    private static Object category(Context ctx) {        Object o = tryNew("com.coui.appcompat.preference.COUIPreferenceCategory", ctx);
+    private static Object category(Context ctx) {
+        Object o = tryCoui("COUIPreferenceCategory", ctx);
         if (o != null) {
             return o;
         }
@@ -771,6 +881,73 @@ final class SettingsInjector {
             clsGroup.getMethod("removePreference", clsPref).invoke(group, pref);
         } catch (Throwable ignored) {
         }
+    }
+
+    /**
+     * 这个页面是不是相册的主设置页。
+     *
+     * 先认类名（命中就直接算），类名不认识时退一步看内容：
+     * 主设置页一定有「浏览」「同步与传输」这几个分类，用它们的 key 或标题认。
+     * 认不出来就什么都不做，宁可这一版不显示，也不往隐私页/关于页里乱塞东西。
+     */
+    private static boolean shouldInject(Object fragment, Object screen) {
+        String cn = fragment.getClass().getName();
+        for (String f : FRAGMENTS) {
+            if (f.equals(cn)) {
+                return true;
+            }
+        }
+        for (String k : MAIN_KEYS) {
+            if (find(screen, k) != null) {
+                return true;
+            }
+        }
+        if (indexOfTitledAny(screen, ANCHOR_TITLES) >= 0) {
+            return true;
+        }
+        Lg.w(GalleryDavEntry.TAG, "跳过非主设置页: " + cn);
+        return false;
+    }
+
+    /**
+     * 找插入位置：优先「浏览」分类的 key，其次按标题，最后放到「同步与传输」后面。
+     * 都找不到返回 -1，走追加 + 末尾占位项摘除的老路。
+     */
+    private static int anchorIndex(Object screen) {
+        int i = indexOfKey(screen, "pref_category_key_browser");
+        if (i >= 0) {
+            return i;
+        }
+        i = indexOfTitledAny(screen, ANCHOR_TITLES);
+        if (i >= 0) {
+            return i;
+        }
+        i = indexOfKey(screen, "pref_category_key_sending");
+        if (i >= 0) {
+            return i + 1;
+        }
+        return -1;
+    }
+
+    private static int indexOfKey(Object screen, String key) {
+        int n = preferenceCount(screen);
+        for (int i = 0; i < n; i++) {
+            Object p = preferenceAt(screen, i);
+            if (p != null && key.equals(str(p, "getKey"))) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int indexOfTitledAny(Object screen, String[] titles) {
+        for (String t : titles) {
+            int i = indexOfTitled(screen, t);
+            if (i >= 0) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     /** 找标题等于 title 的那一项（分组标题），找不到返回 -1。 */

@@ -8,12 +8,17 @@ plugins {
     id("com.android.application")
 }
 
-// 复用本机已有的签名配置（E:\AI\keystore.properties + E:\AI\MT.jks）
+// 复用本机已有的签名配置（E:\AI\keystore.properties + E:\AI\MT.jks）。
+// CI（GitHub Actions）上没有这个文件，改由环境变量注入，见 signingConfigs 里的 GDAV_*。
 val keystorePropsFile = file("E:\\AI\\keystore.properties")
 val keystoreProps = Properties()
 if (keystorePropsFile.exists()) {
     FileInputStream(keystorePropsFile).use { keystoreProps.load(it) }
 }
+
+fun envOr(name: String): String? = System.getenv(name)?.takeIf { it.isNotBlank() }
+
+val isWindows = System.getProperty("os.name").lowercase().contains("win")
 
 android {
     namespace = "com.muort.gallerydav"
@@ -26,8 +31,8 @@ android {
         applicationId = "com.muort.gallerydav"
         minSdk = 29
         targetSdk = 37
-        versionCode = 169
-        versionName = "1.6.9"
+        versionCode = 170
+        versionName = "1.7.0"
         // 发布版默认关日志；要抓现场就 -PverboseLogs=true 打一个测试包（签名不变，可覆盖安装）
         buildConfigField(
             "boolean",
@@ -42,10 +47,18 @@ android {
 
     signingConfigs {
         create("release") {
-            storeFile = file(keystoreProps.getProperty("storeFile", "E:\\AI\\MT.jks"))
-            storePassword = keystoreProps.getProperty("storePassword", "")
-            keyAlias = keystoreProps.getProperty("keyAlias", "")
-            keyPassword = keystoreProps.getProperty("keyPassword", "")
+            // CI 走环境变量（GDAV_KEYSTORE_FILE 指向 workflow 里 decode 出来的 jks），
+            // 本机走 E:\AI\keystore.properties，两条路互不干扰。
+            storeFile = file(
+                envOr("GDAV_KEYSTORE_FILE")
+                    ?: keystoreProps.getProperty("storeFile", "E:\\AI\\MT.jks")
+            )
+            storePassword = envOr("GDAV_STORE_PASSWORD")
+                ?: keystoreProps.getProperty("storePassword", "")
+            keyAlias = envOr("GDAV_KEY_ALIAS")
+                ?: keystoreProps.getProperty("keyAlias", "")
+            keyPassword = envOr("GDAV_KEY_PASSWORD")
+                ?: keystoreProps.getProperty("keyPassword", "")
         }
     }
 
@@ -142,8 +155,9 @@ tasks.matching { it.name == "packageRelease" }.configureEach {
         val apk = outputs.files.asFileTree.files.first { it.extension == "apk" }
         val sdkDir = findSdkDir()
         val btDir = file("$sdkDir/build-tools/${android.buildToolsVersion}")
-        val zipalign = file("$btDir/zipalign.exe")
-        val apksigner = file("$btDir/apksigner.bat")
+        // Windows 带 .exe/.bat，Linux/macOS 没有后缀
+        val zipalign = file("$btDir/" + if (isWindows) "zipalign.exe" else "zipalign")
+        val apksigner = file("$btDir/" + if (isWindows) "apksigner.bat" else "apksigner")
         val signing = android.signingConfigs.getByName("release")
 
         val stripped = file("${apk.parentFile}/${apk.nameWithoutExtension}-stripped.apk")
@@ -184,8 +198,8 @@ tasks.matching { it.name == "packageRelease" }.configureEach {
             }
 
             runCommand(zipalign.absolutePath, "-f", "4", stripped.absolutePath, aligned.absolutePath)
-            runCommand(
-                apksigner.absolutePath, "sign",
+            val signArgs = arrayOf(
+                "sign",
                 "--ks", signing.storeFile!!.absolutePath,
                 "--ks-pass", "pass:${signing.storePassword!!}",
                 "--ks-key-alias", signing.keyAlias!!,
@@ -193,6 +207,12 @@ tasks.matching { it.name == "packageRelease" }.configureEach {
                 "--out", apk.absolutePath,
                 aligned.absolutePath
             )
+            if (isWindows) {
+                runCommand(apksigner.absolutePath, *signArgs)
+            } else {
+                // Linux/macOS 上 apksigner 是 shell 脚本，用 sh 起最稳（不依赖仓库里的可执行位）
+                runCommand("sh", apksigner.absolutePath, *signArgs)
+            }
         } finally {
             stripped.delete()
             aligned.delete()

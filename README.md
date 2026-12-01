@@ -22,13 +22,13 @@ LSPosed 模块：把 WebDAV 相册同步注入 ColorOS / OPPO 相册设置页，
 ## 环境要求
 
 - Android 10+（minSdk 29）
-- 已安装 LSPosed 或 Vector，支持 libxposed API 102
+- 已安装 LSPosed ，支持 libxposed API 102
 - 目标应用：ColorOS / OPPO 相册（`com.coloros.gallery3d`）
 
 ## 使用方法
 
 1. 安装模块 APK。
-2. 在 LSPosed / Vector 中启用模块，作用域勾选「相册」。
+2. 在 LSPosed 中启用模块，作用域勾选「相册」。
 3. 打开相册 → 设置 → WebDAV 同步，填写服务器地址、账号、密码，按需修改远端根目录（默认 `/GalleryDav`）。
 4. 点「测试连接」确认可用，然后打开「自动同步」或点「立即同步」。
 
@@ -38,6 +38,12 @@ LSPosed 模块：把 WebDAV 相册同步注入 ColorOS / OPPO 相册设置页，
 
 ```powershell
 .\gradlew assembleRelease
+```
+
+抓现场用的测试包（带日志，签名不变，可直接覆盖安装）：
+
+```powershell
+.\gradlew assembleRelease -PverboseLogs=true
 ```
 
 ## 技术栈
