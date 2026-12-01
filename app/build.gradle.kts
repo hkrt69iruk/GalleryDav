@@ -28,7 +28,9 @@ android {
     buildToolsVersion = "37.0.0"
 
     defaultConfig {
-        applicationId = "com.muort.gallerydav"
+        // 发布到 Xposed-Modules-Repo 要求包名可自证：com.* 需要域名 TXT 记录，
+        // 没有域名就走 io.github.<用户名> 前缀。namespace 保持不变，Java 包名/资源 id 都不动。
+        applicationId = "io.github.muort521.gallerydav"
         minSdk = 29
         targetSdk = 37
         versionCode = 170

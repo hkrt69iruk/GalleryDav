@@ -24,6 +24,7 @@ LSPosed 模块：把 WebDAV 相册同步注入 ColorOS / OPPO 相册设置页，
 - Android 10+（minSdk 29）
 - 已安装 LSPosed ，支持 libxposed API 102
 - 目标应用：ColorOS / OPPO 相册（`com.coloros.gallery3d`）
+- 模块包名：`io.github.muort521.gallerydav`（上架 Xposed-Modules-Repo 需要可自证的包名）。早期自用版是 `com.muort.gallerydav`，两者互相独立——从旧包切过来先卸载旧的，否则两个模块会同时挂钩相册
 
 ## 使用方法
 

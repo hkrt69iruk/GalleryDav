@@ -2,11 +2,13 @@
 # GalleryDav — Xposed 模块 R8 规则
 # =============================================================================
 
-# Xposed 入口类：保留为种子，允许改名（java_init.list 会被自动改写）
--keep,allowobfuscation class com.muort.gallerydav.xposed.GalleryDavEntry {
+# Xposed 入口类：类名必须保留。
+# 之前用 allowobfuscation + -adaptresourcefilecontents 让它改名（结果变成默认包下的单字母类 i），
+# 虽然能跑，但排查问题和仓库审核时都很难看，这里直接保留原名。
+-keep class com.muort.gallerydav.xposed.GalleryDavEntry {
     <init>();
 }
--keep,allowobfuscation class * extends io.github.libxposed.api.XposedModule
+-keep class * extends io.github.libxposed.api.XposedModule
 
 # libxposed 是 compileOnly 桩
 -dontwarn io.github.libxposed.api.**

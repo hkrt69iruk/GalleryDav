@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: '版本标签（例如: v1.7.0，必须与 app/build.gradle.kts 的 versionName 一致）'
+        description: '版本号（如 1.7.0 或 v1.7.0），必须与 app/build.gradle.kts 的 versionName 一致；Release 标签会自动拼成 versionCode-versionName'
         required: true
         type: string
       prerelease:
@@ -74,19 +74,22 @@ jobs:
       run: |
         VERSION_NAME=$(grep -m1 'versionName' app/build.gradle.kts | awk -F'"' '{print $2}')
         VERSION_CODE=$(grep -m1 'versionCode' app/build.gradle.kts | awk -F'=' '{print $2}' | tr -d ' ')
-        TAG="${{ inputs.version_tag }}"
-        EXPECTED="${TAG#v}"
+        INPUT_TAG="${{ inputs.version_tag }}"
+        EXPECTED="${INPUT_TAG#v}"
+
+        # Xposed-Modules-Repo 规定：标签必须是 [versionCode]-[versionName]
+        TAG="${VERSION_CODE}-${VERSION_NAME}"
 
         echo "version_name=$VERSION_NAME" >> $GITHUB_OUTPUT
         echo "version_code=$VERSION_CODE" >> $GITHUB_OUTPUT
         echo "tag_name=$TAG" >> $GITHUB_OUTPUT
-        echo "apk_name=GalleryDav-${EXPECTED}.apk" >> $GITHUB_OUTPUT
+        echo "apk_name=GalleryDav-${VERSION_NAME}.apk" >> $GITHUB_OUTPUT
 
         if [ "$VERSION_NAME" != "$EXPECTED" ]; then
-          echo "::error::标签 $TAG 与 app/build.gradle.kts 里的 versionName $VERSION_NAME 不一致，请先改版本号再发"
+          echo "::error::输入版本 $INPUT_TAG 与 app/build.gradle.kts 里的 versionName $VERSION_NAME 不一致，请先改版本号再发"
           exit 1
         fi
-        echo "版本校验通过: $VERSION_NAME ($VERSION_CODE)"
+        echo "版本校验通过: $VERSION_NAME ($VERSION_CODE) → tag $TAG"
 
     - name: Rename APK
       run: |
@@ -105,15 +108,24 @@ jobs:
       id: release_notes
       run: |
         TAG_NAME="${{ steps.version.outputs.tag_name }}"
-        RELEASE_NOTES_FILE="RELEASE_NOTES_${TAG_NAME}.md"
+        VERSION_NAME="${{ steps.version.outputs.version_name }}"
 
-        if [ -f "$RELEASE_NOTES_FILE" ]; then
+        # 发布说明文件优先按版本号找，其次按标签名找
+        RELEASE_NOTES_FILE=""
+        for f in "RELEASE_NOTES_v${VERSION_NAME}.md" "RELEASE_NOTES_${VERSION_NAME}.md" "RELEASE_NOTES_${TAG_NAME}.md"; do
+          if [ -f "$f" ]; then
+            RELEASE_NOTES_FILE="$f"
+            break
+          fi
+        done
+
+        if [ -n "$RELEASE_NOTES_FILE" ]; then
           echo "使用 $RELEASE_NOTES_FILE 作为发布说明"
           cp "$RELEASE_NOTES_FILE" release_notes.md
         else
-          echo "未找到 $RELEASE_NOTES_FILE，使用默认模板"
+          echo "未找到发布说明文件，使用默认模板"
           {
-            echo "## 相册 WebDAV 同步 ${TAG_NAME}"
+            echo "## 相册 WebDAV 同步 ${VERSION_NAME}"
             echo ""
             echo "### 下载"
             echo "点下方 APK 安装（已签名）。装完记得在 LSPosed 里启用模块，作用域勾上「相册」，然后强制停止相册。"
@@ -160,10 +172,37 @@ jobs:
         fi
         gh release create "$TAG_NAME" \
           "$APK_FILE" \
-          --title "$TAG_NAME" \
+          --title "${{ steps.version.outputs.version_name }}" \
           --notes-file release_notes.md \
           $EXTRA_ARGS
         echo "Release $TAG_NAME 已发布"
+
+    # LSPosed 模块仓库（Xposed-Modules-Repo/<包名>）要求同样的标签、标题、正文与 APK。
+    # 配了 LSPOSED_REPO_TOKEN 才会执行，没配就只发到自己仓库。
+    - name: Mirror release to Xposed-Modules-Repo
+      if: success()
+      env:
+        GH_TOKEN: ${{ secrets.LSPOSED_REPO_TOKEN }}
+        MODULE_REPO: ${{ vars.LSPOSED_REPO }}
+      run: |
+        if [ -z "$GH_TOKEN" ]; then
+          echo "未配置 LSPOSED_REPO_TOKEN，跳过镜像"
+          exit 0
+        fi
+        REPO="${MODULE_REPO:-Xposed-Modules-Repo/$(grep -m1 'applicationId' app/build.gradle.kts | awk -F'"' '{print $2}')}"
+        TAG_NAME="${{ steps.version.outputs.tag_name }}"
+        VERSION_NAME="${{ steps.version.outputs.version_name }}"
+        APK_FILE="app/build/outputs/apk/release/${{ steps.version.outputs.apk_name }}"
+
+        echo "镜像到 $REPO，标签 $TAG_NAME"
+        if gh release view "$TAG_NAME" --repo "$REPO" > /dev/null 2>&1; then
+          gh release delete "$TAG_NAME" --repo "$REPO" --yes
+        fi
+        gh release create "$TAG_NAME" \
+          "$APK_FILE" \
+          --repo "$REPO" \
+          --title "$VERSION_NAME" \
+          --notes-file release_notes.md
 
     - name: Send APK to Telegram
       if: success()

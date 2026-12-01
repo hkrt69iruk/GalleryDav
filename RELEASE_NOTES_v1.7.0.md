@@ -2,7 +2,7 @@
 
 把手机相册直接接到你自己的 WebDAV 网盘：拍完自动上传，换机或云端有新照片时再拉回本地。配置入口就在相册自己的设置页里，模块本身没有图标、没有界面、不申请任何权限。
 
-- 模块包名：`com.muort.gallerydav`（应用名「相册 WebDAV」）
+- 模块包名：`io.github.muort521.gallerydav`（应用名「相册 WebDAV」）
 - 目标应用：`com.coloros.gallery3d`（ColorOS 相册，OPPO / 一加国行通用）
 - 实测基线：相册 17.24.84（17024084），ColorOS 17 / Android 17
 - 运行要求：Android 10+，LSPosed （libxposed API 102）
