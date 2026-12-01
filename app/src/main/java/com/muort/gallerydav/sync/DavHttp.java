@@ -41,12 +41,15 @@ final class DavHttp {
         final String reason;
         final Map<String, String> headers;
         final String snippet;
+        /** 需要完整正文时（PROPFIND 的 multistatus）才非空。 */
+        final String body;
 
-        Resp(int code, String reason, Map<String, String> headers, String snippet) {
+        Resp(int code, String reason, Map<String, String> headers, String snippet, String body) {
             this.code = code;
             this.reason = reason;
             this.headers = headers;
             this.snippet = snippet;
+            this.body = body;
         }
 
         String header(String name) {
@@ -65,6 +68,13 @@ final class DavHttp {
     static Resp request(String method, String urlStr, Map<String, String> extraHeaders,
                         String authHeader, InputStream body, long bodyLen, String contentType)
             throws IOException {
+        return request(method, urlStr, extraHeaders, authHeader, body, bodyLen, contentType, 0);
+    }
+
+    /** maxBody > 0 时把响应正文完整读出来（上限 maxBody 字节），用于 PROPFIND 的 multistatus。 */
+    static Resp request(String method, String urlStr, Map<String, String> extraHeaders,
+                        String authHeader, InputStream body, long bodyLen, String contentType,
+                        int maxBody) throws IOException {
 
         URL url = new URL(urlStr);
         boolean tls = "https".equalsIgnoreCase(url.getProtocol());
@@ -164,7 +174,32 @@ final class DavHttp {
             }
 
             String snippet = "";
-            if (code >= 400 || code == 207) {
+            String fullBody = null;
+            String te = header(headers, "Transfer-Encoding");
+            boolean chunked = te != null && te.toLowerCase(Locale.US).contains("chunked");
+
+            if (maxBody > 0) {
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                try {
+                    if (chunked) {
+                        readChunked(in, bos, maxBody);
+                    } else {
+                        byte[] buf = new byte[8192];
+                        int total = 0;
+                        int n;
+                        while (total < maxBody
+                                && (n = in.read(buf, 0, Math.min(buf.length, maxBody - total))) > 0) {
+                            bos.write(buf, 0, n);
+                            total += n;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                fullBody = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+                if (code >= 400) {
+                    snippet = shortSnippet(fullBody);
+                }
+            } else if (code >= 400 || code == 207) {
                 ByteArrayOutputStream bos = new ByteArrayOutputStream();
                 byte[] buf = new byte[256];
                 int total = 0;
@@ -176,14 +211,10 @@ final class DavHttp {
                     }
                 } catch (Throwable ignored) {
                 }
-                snippet = new String(bos.toByteArray(), StandardCharsets.UTF_8)
-                        .replaceAll("\\s+", " ").trim();
-                if (snippet.length() > 200) {
-                    snippet = snippet.substring(0, 200);
-                }
+                snippet = shortSnippet(new String(bos.toByteArray(), StandardCharsets.UTF_8));
             }
 
-            return new Resp(code, reason, new HashMap<>(headers), snippet);
+            return new Resp(code, reason, new HashMap<>(headers), snippet, fullBody);
         } finally {
             try {
                 if (ssl != null) {
@@ -194,6 +225,56 @@ final class DavHttp {
             try {
                 socket.close();
             } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static String shortSnippet(String raw) {
+        String s = raw == null ? "" : raw.replaceAll("\\s+", " ").trim();
+        return s.length() > 200 ? s.substring(0, 200) : s;
+    }
+
+    /** 解 Transfer-Encoding: chunked 的正文。 */
+    private static void readChunked(InputStream in, ByteArrayOutputStream out, int max)
+            throws IOException {
+        while (true) {
+            String sizeLine = readLine(in);
+            if (sizeLine == null) {
+                return;
+            }
+            int semi = sizeLine.indexOf(';');
+            if (semi >= 0) {
+                sizeLine = sizeLine.substring(0, semi);
+            }
+            sizeLine = sizeLine.trim();
+            if (sizeLine.isEmpty()) {
+                continue;
+            }
+            int size;
+            try {
+                size = Integer.parseInt(sizeLine, 16);
+            } catch (NumberFormatException e) {
+                return;
+            }
+            if (size <= 0) {
+                return;
+            }
+            int left = size;
+            byte[] buf = new byte[4096];
+            while (left > 0) {
+                int n = in.read(buf, 0, Math.min(buf.length, left));
+                if (n < 0) {
+                    return;
+                }
+                int keep = Math.min(n, max - out.size());
+                if (keep > 0) {
+                    out.write(buf, 0, keep);
+                }
+                left -= n;
+            }
+            readLine(in);
+            if (out.size() >= max) {
+                return;
             }
         }
     }

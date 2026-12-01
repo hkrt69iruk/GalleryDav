@@ -23,6 +23,12 @@ public final class Prefs {
     public static final String K_ENABLED = "enabled";
     public static final String K_LAST_RESULT = "last_result";
     public static final String K_LAST_AT = "last_at";
+    public static final String K_MODE = "mode";
+
+    /** 备份：只上传，远端永不删除。 */
+    public static final String MODE_BACKUP = "backup";
+    /** 同步：本地删除删远端，远端删除删本地。 */
+    public static final String MODE_SYNC = "sync";
 
     private Prefs() {
     }
@@ -83,6 +89,15 @@ public final class Prefs {
 
     public static boolean enabled(Context c) {
         return sp(c).getBoolean(K_ENABLED, false);
+    }
+
+    /** true = 同步模式（双向删除），false = 备份模式（只传不删）。 */
+    public static boolean syncMode(Context c) {
+        return MODE_SYNC.equals(sp(c).getString(K_MODE, MODE_BACKUP));
+    }
+
+    public static void setSyncMode(Context c, boolean sync) {
+        sp(c).edit().putString(K_MODE, sync ? MODE_SYNC : MODE_BACKUP).apply();
     }
 
     public static boolean configured(Context c) {

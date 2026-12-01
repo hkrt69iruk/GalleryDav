@@ -7,17 +7,19 @@ import com.muort.gallerydav.Prefs;
 
 import java.io.InputStream;
 import java.util.Calendar;
-import java.util.List;
 import java.util.Locale;
 
 /** 一次同步运行：扫描 MediaStore -> 比对账本 -> 上传到 WebDAV。 */
 public final class SyncEngine {
 
-    /** 单次运行最多排进多少条（相册几万张也能一次排完，真正的量以 MediaStore 返回为准）。 */
-    public static final int SCAN_LIMIT = 50000;
+    /** 同步模式下一轮最多删多少个远端文件，剩下的下一轮继续。 */
+    private static final int DELETE_BUDGET = 500;
 
     public interface Callback {
-        /** done 从 0 开始自增；current 是当前文件名。 */
+        /**
+         * done 从 0 开始自增；current 是当前文件名。
+         * total 为 0 表示总数未知（1.5.1 起是流式扫描，不再预先知道总数）。
+         */
         void onProgress(int done, int total, String current);
 
         boolean isCancelled();
@@ -46,28 +48,113 @@ public final class SyncEngine {
             return r;
         }
 
-        WebDavClient client = new WebDavClient(Prefs.url(context), Prefs.user(context), Prefs.pass(context));
-        String root = Prefs.root(context);
-        Ledger ledger = new Ledger(context);
+        final WebDavClient client = new WebDavClient(Prefs.url(context), Prefs.user(context), Prefs.pass(context));
+        final Ledger ledger = new Ledger(context);
 
-        List<MediaScanner.Item> items = MediaScanner.query(context, Prefs.includeVideos(context), SCAN_LIMIT);
-        r.total = items.size();
+        final Run st = new Run(context, client, Prefs.root(context), ledger, cb, r);
+        st.snap = ledger.snapshot();
+        st.now = System.currentTimeMillis();
+
+        MediaScanner.Scan scan = MediaScanner.stream(context, Prefs.includeVideos(context), st);
+        r.total = scan.count;
         Diag.log(context, "scan(视频=" + Prefs.includeVideos(context) + ")", MediaScanner.lastDiag());
-        if (items.isEmpty()) {
+        if (r.total == 0) {
             r.message = "没有可同步的媒体（MediaStore 返回 0 条，诊断见 Download/gdav-debug.txt）";
             return r;
         }
 
-        String lastError = null;
-        java.util.Map<Long, Ledger.Entry> snap = ledger.snapshot();
-        long now = System.currentTimeMillis();
-        int done = 0;
-        for (MediaScanner.Item item : items) {
+        // ---- 同步模式：本地删掉的，云端一起删（直删） ----
+        // 只有「游标真的走到尾」才敢删：没走完 / 被取消时，"没扫到"不代表"已删除"。
+        int remoteDeleted = 0;
+        int delFailed = 0;
+        boolean deleteSkipped = false;
+        boolean syncMode = Prefs.syncMode(context);
+        if (syncMode) {
+            if (!scan.complete || scan.cancelled) {
+                deleteSkipped = true;
+            } else {
+                java.util.Map<Long, Ledger.Entry> after = ledger.snapshot();
+                for (java.util.Map.Entry<Long, Ledger.Entry> e : after.entrySet()) {
+                    Ledger.Entry le = e.getValue();
+                    if (le.state != Ledger.STATE_OK || le.remote == null || le.remote.isEmpty()) {
+                        continue;
+                    }
+                    if (st.alive.contains(e.getKey())) {
+                        continue;
+                    }
+                    if (remoteDeleted >= DELETE_BUDGET) {
+                        break;
+                    }
+                    try {
+                        client.delete(le.remote);
+                        ledger.remove(e.getKey());
+                        remoteDeleted++;
+                    } catch (Throwable t) {
+                        delFailed++;
+                        Diag.log(context, "del-remote-err", le.remote + " → " + shortError(t));
+                    }
+                }
+            }
+        }
+
+        StringBuilder sb = new StringBuilder();
+        if (scan.cancelled) {
+            sb.append("已取消 · ");
+        }
+        sb.append("扫描 ").append(r.total)
+                .append(" · 上传 ").append(r.uploaded)
+                .append(" · 跳过 ").append(r.skipped)
+                .append(" · 失败 ").append(r.failed);
+        if (syncMode) {
+            if (deleteSkipped) {
+                sb.append(" · 删远端 跳过（扫描未完成）");
+            } else {
+                sb.append(" · 删远端 ").append(remoteDeleted);
+                if (delFailed > 0) {
+                    sb.append("（失败 ").append(delFailed).append("）");
+                }
+            }
+        }
+        if (r.failed > 0 && st.lastError != null) {
+            sb.append("（").append(st.lastError).append("）");
+        }
+        r.message = sb.toString();
+        Diag.log(context, "result", r.message);
+        return r;
+    }
+
+    /** 承载一次运行的中间状态，同时也是扫描回调：边扫边传，不把整个相册攒进内存。 */
+    private static final class Run implements MediaScanner.Sink {
+        final Context ctx;
+        final WebDavClient client;
+        final String root;
+        final Ledger ledger;
+        final Callback cb;
+        final Result r;
+        final java.util.Set<Long> alive = new java.util.HashSet<>();
+
+        java.util.Map<Long, Ledger.Entry> snap = java.util.Collections.emptyMap();
+        long now;
+        int done;
+        String lastError;
+
+        Run(Context ctx, WebDavClient client, String root, Ledger ledger, Callback cb, Result r) {
+            this.ctx = ctx;
+            this.client = client;
+            this.root = root;
+            this.ledger = ledger;
+            this.cb = cb;
+            this.r = r;
+        }
+
+        @Override
+        public boolean onItem(MediaScanner.Item item) {
             if (cb != null && cb.isCancelled()) {
-                r.message = "已取消";
-                break;
+                return false;
             }
             done++;
+            alive.add(item.id);
+
             String album = albumOf(item);
             String[] ymd = ymd(item.bestTimestamp());
             String remoteDir = root + "/" + album + "/" + ymd[0] + "/" + ymd[1];
@@ -85,17 +172,15 @@ public final class SyncEngine {
                     && old.retryAt > now;
             if (same || cooling) {
                 r.skipped++;
-                if (cb != null) {
-                    cb.onProgress(done, items.size(), item.name);
-                }
-                continue;
+                progress(item);
+                return true;
             }
 
             try {
                 if (!client.ensureDirs(remoteDir)) {
                     throw new IllegalStateException("无法创建远端目录 " + remoteDir);
                 }
-                try (InputStream in = context.getContentResolver().openInputStream(item.uri())) {
+                try (InputStream in = ctx.getContentResolver().openInputStream(item.uri())) {
                     if (in == null) {
                         throw new IllegalStateException("无法读取本地文件");
                     }
@@ -108,22 +193,15 @@ public final class SyncEngine {
                 lastError = shortError(t);
                 ledger.markFailed(item.id, item.size, item.dateModified, remotePath, lastError);
             }
-            if (cb != null) {
-                cb.onProgress(done, items.size(), item.name);
-            }
+            progress(item);
+            return true;
         }
 
-        StringBuilder sb = new StringBuilder();
-        sb.append("扫描 ").append(r.total)
-                .append(" · 上传 ").append(r.uploaded)
-                .append(" · 跳过 ").append(r.skipped)
-                .append(" · 失败 ").append(r.failed);
-        if (r.failed > 0 && lastError != null) {
-            sb.append("（").append(lastError).append("）");
+        private void progress(MediaScanner.Item item) {
+            if (cb != null) {
+                cb.onProgress(done, 0, item.name);
+            }
         }
-        r.message = sb.toString();
-        Diag.log(context, "result", r.message);
-        return r;
     }
 
     /** 只发一次「连通性 + 认证」探针，用于设置页自检。 */

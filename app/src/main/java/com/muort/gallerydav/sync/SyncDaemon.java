@@ -274,8 +274,13 @@ public final class SyncDaemon {
             SyncEngine.Result r = SyncEngine.run(c, new SyncEngine.Callback() {
                 @Override
                 public void onProgress(int done, int total, String current) {
-                    if (done == total || done % 5 == 0) {
-                        progress = "同步中 " + done + "/" + total + " · " + current;
+                    if (total > 0) {
+                        if (done == total || done % 5 == 0) {
+                            progress = "同步中 " + done + "/" + total + " · " + current;
+                        }
+                    } else if (done == 1 || done % 5 == 0) {
+                        // 流式扫描拿不到总数，只报已处理条数
+                        progress = "同步中 已处理 " + done + " · " + current;
                     }
                 }
 

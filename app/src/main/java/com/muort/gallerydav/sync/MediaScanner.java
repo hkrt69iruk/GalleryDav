@@ -10,11 +10,12 @@ import android.os.Build;
 import android.os.Environment;
 import android.provider.MediaStore;
 
-import java.util.ArrayList;
-import java.util.List;
-
 /**
- * 从 MediaStore 里按「最近修改」倒序取待同步的图片 / 视频。
+ * 从 MediaStore 里按「最近修改」倒序流式取待同步的图片 / 视频。
+ *
+ * 1.5.1 起不再有「一次只扫 N 条」的上限：游标从头走到尾，逐条交给调用方处理，
+ * 内存里不会攒下整个相册的列表。{@link Scan#complete} 表示游标是否真的走到了底，
+ * 同步模式只在这个标志为 true 时才敢删远端（没走完不等于「本地已删除」）。
  *
  * 相册在部分 ColorOS 版本上对 MediaStore 的可见性不完全一样（个别机型/权限状态会让
  * 某些列或某些 volume 直接抛异常），所以这里做了「多路尝试」：
@@ -57,6 +58,21 @@ public final class MediaScanner {
         }
     }
 
+    /** 每条媒体的消费者；返回 false 表示中止本轮（用户取消）。 */
+    public interface Sink {
+        boolean onItem(Item item);
+    }
+
+    /** 一轮扫描的概况。 */
+    public static final class Scan {
+        /** 实际交出去多少条 */
+        public int count;
+        /** 游标是否完整走到尾（中途异常或取消则为 false） */
+        public boolean complete;
+        /** 是否被调用方中止 */
+        public boolean cancelled;
+    }
+
     private static final StringBuilder DIAG = new StringBuilder();
 
     private MediaScanner() {
@@ -75,7 +91,12 @@ public final class MediaScanner {
         }
     }
 
-    public static List<Item> query(Context context, boolean includeVideos, int limit) {
+    /**
+     * 遍历相册里的全部图片 / 视频，逐条回调 sink。不设条数上限。
+     *
+     * @return 概况（条数、是否完整遍历、是否被取消）
+     */
+    public static Scan stream(Context context, boolean includeVideos, Sink sink) {
         synchronized (DIAG) {
             DIAG.setLength(0);
         }
@@ -87,6 +108,7 @@ public final class MediaScanner {
                 + " readVideo=" + granted(context, "android.permission.READ_MEDIA_VIDEO")
                 + " readExt=" + granted(context, Manifest.permission.READ_EXTERNAL_STORAGE));
 
+        Scan sc = new Scan();
         Uri files = MediaStore.Files.getContentUri("external");
         String sort = MediaStore.MediaColumns.DATE_MODIFIED + " DESC";
 
@@ -96,26 +118,28 @@ public final class MediaScanner {
 
         // 只保留 media_type 这一个条件：ColorOS 的 MediaProvider 会校验 selection，
         // 多写 "AND size > 0" 会直接抛 IllegalArgumentException: Invalid token size。
-        // size / 回收站状态的过滤放到 Java 侧做（attempt 里已处理）。
-        List<Item> out = attempt("files+type", context, files, sel, sort, includeVideos, limit);
-        if (!out.isEmpty()) {
-            return out;
+        // size / 回收站状态的过滤放到 Java 侧做。
+        if (walk(sc, "files+type", context, files, sel, sort, includeVideos, sink)) {
+            return sc;
         }
-        out = attempt("files+all", context, files, null, sort, includeVideos, limit);
-        if (!out.isEmpty()) {
-            return out;
+        if (walk(sc, "files+all", context, files, null, sort, includeVideos, sink)) {
+            return sc;
         }
-        out = attempt("images", context, MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                null, sort, false, limit);
+
+        // 分表兜底：images 与 video 都要跑完（不能有一个命中就 return，否则漏掉视频）。
+        int before = sc.count;
+        walk(sc, "images", context, MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                null, sort, false, sink);
         if (includeVideos) {
-            out.addAll(attempt("video", context, MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                    null, sort, true, limit));
+            walk(sc, "video", context, MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    null, sort, true, sink);
         }
-        if (!out.isEmpty()) {
-            out.sort((a, b) -> Long.compare(b.dateModified, a.dateModified));
-            return out;
+        if (sc.count > before) {
+            return sc;
         }
-        return attempt("files+nosort", context, files, null, null, includeVideos, limit);
+
+        walk(sc, "files+nosort", context, files, null, null, includeVideos, sink);
+        return sc;
     }
 
     private static boolean allFiles(Context c) {
@@ -137,20 +161,26 @@ public final class MediaScanner {
     }
 
     /**
-     * 一次查询尝试。projection 故意传 null（要全部列），列索引按名字取，
-     * 某个列不存在时只影响那一项，不会让整次查询失败。
+     * 走一条查询路径，把每一行都交给 sink。
+     *
+     * projection 故意传 null（要全部列），列索引按名字取，某个列不存在时只影响那一项，
+     * 不会让整次查询失败。
+     *
+     * @return 这一路是否交出了至少一条
      */
-    private static List<Item> attempt(String tag, Context ctx, Uri uri, String selection,
-                                      String sortOrder, boolean withVideo, int limit) {
-        List<Item> out = new ArrayList<>(Math.min(limit, 256));
+    private static boolean walk(Scan sc, String tag, Context ctx, Uri uri, String selection,
+                                String sortOrder, boolean withVideo, Sink sink) {
         ContentResolver cr = ctx.getContentResolver();
         Cursor cur = null;
         int rows = 0;
+        int emitted = 0;
+        boolean any = false;
+        sc.complete = false;
         try {
             cur = cr.query(uri, null, selection, null, sortOrder);
             if (cur == null) {
                 diag(tag + ": cursor=null");
-                return out;
+                return false;
             }
             int iId = cur.getColumnIndex("_id");
             int iName = cur.getColumnIndex("_display_name");
@@ -184,19 +214,29 @@ public final class MediaScanner {
                 if (id <= 0 || name == null || name.isEmpty() || size <= 0) {
                     continue;
                 }
-                out.add(new Item(
+                Item item = new Item(
                         id, name, size,
                         iMod >= 0 ? cur.getLong(iMod) : 0,
                         iTaken >= 0 ? cur.getLong(iTaken) : 0,
                         iBucket >= 0 ? cur.getString(iBucket) : null,
                         iRel >= 0 ? cur.getString(iRel) : null,
-                        iMime >= 0 ? cur.getString(iMime) : null));
-                if (out.size() >= limit) {
+                        iMime >= 0 ? cur.getString(iMime) : null);
+                sc.count++;
+                emitted++;
+                any = true;
+                if (!sink.onItem(item)) {
+                    sc.cancelled = true;
+                    sc.complete = false;
                     break;
                 }
             }
-            diag(tag + ": rows=" + rows + " kept=" + out.size());
+            // 没被取消、也没抛异常 = 这一路确实读到了最后一行
+            if (!sc.cancelled) {
+                sc.complete = true;
+            }
+            diag(tag + ": rows=" + rows + " emitted=" + emitted);
         } catch (Throwable t) {
+            sc.complete = false;
             diag(tag + ": ERR " + t.getClass().getSimpleName() + ": " + t.getMessage());
         } finally {
             if (cur != null) {
@@ -206,6 +246,6 @@ public final class MediaScanner {
                 }
             }
         }
-        return out;
+        return any;
     }
 }

@@ -156,8 +156,16 @@ public final class Ledger extends SQLiteOpenHelper {
         getWritableDatabase().insertWithOnConflict("files", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
     }
 
-    public int countOk() {
-        Cursor cur = getReadableDatabase().rawQuery(
+    /** 媒体已彻底删除（本地 / 远端），账本记录一起清掉。 */
+    public void remove(long mediaId) {
+        try {
+            getWritableDatabase().delete("files", "media_id=?",
+                    new String[]{String.valueOf(mediaId)});
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public int countOk() {        Cursor cur = getReadableDatabase().rawQuery(
                 "SELECT COUNT(*) FROM files WHERE state=" + STATE_OK, null);
         try {
             return cur.moveToFirst() ? cur.getInt(0) : 0;

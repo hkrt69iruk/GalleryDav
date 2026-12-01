@@ -52,6 +52,7 @@ final class SettingsInjector {
     private static final String K_USER = "gdav_user";
     private static final String K_PASS = "gdav_pass";
     private static final String K_ROOT = "gdav_root";
+    private static final String K_MODE = "gdav_mode";
     private static final String K_WIFI = "gdav_wifi";
     private static final String K_CHARGE = "gdav_charge";
     private static final String K_VIDEO = "gdav_video";
@@ -70,6 +71,9 @@ final class SettingsInjector {
     private static volatile Class<?> clsGroup;
     private static volatile Class<?> clsClickListener;
     private static volatile String usedRowClass = "";
+
+    /** 「同步模式」二次确认的时间窗。 */
+    private static volatile long lastModeHint;
 
     /** 「上次同步」那一行，配合同步线程做实时刷新。 */
     private static volatile Object statusPref;
@@ -234,6 +238,27 @@ final class SettingsInjector {
             summary(pRoot, cfg.root);
         }));
 
+        // --- 同步模式（语义对齐相册官方的「同步模式 / 备份模式」） ---
+        final Object pMode = row(ctx);
+        title(pMode, "同步模式");
+        key(pMode, K_MODE);
+        summary(pMode, modeText(cfg.syncMode));
+        click(ctx, pMode, () -> {
+            if (!cfg.syncMode) {
+                // 开启是破坏性动作：10 秒内再点一次才生效
+                long now = System.currentTimeMillis();
+                if (now - lastModeHint > 10_000L) {
+                    lastModeHint = now;
+                    toast(ctx, "再点一次确认开启：本地删除会直接删掉云端文件");
+                    return;
+                }
+                lastModeHint = 0;
+            }
+            cfg.syncMode = !cfg.syncMode;
+            Prefs.setSyncMode(ctx, cfg.syncMode);
+            summary(pMode, modeText(cfg.syncMode));
+        });
+
         // --- 开关项 ---
         final Object pWifi = row(ctx);
         title(pWifi, "仅 Wi-Fi 上传");
@@ -342,7 +367,7 @@ final class SettingsInjector {
         // --- 组装 ---
         // 注意顺序：COUI 的分组必须先 attach 到页面，再往里塞子项，
         // 反过来（先塞子项再挂分组）会直接抛异常，整块就消失了。
-        Object[] rows = {pUrl, pUser, pPass, pRoot, pWifi, pCharge, pVideo, pAuto, pSync, pProbe, pStatus};
+        Object[] rows = {pUrl, pUser, pPass, pRoot, pMode, pWifi, pCharge, pVideo, pAuto, pSync, pProbe, pStatus};
 
         // 位置：插到「浏览」分组之前，也就是「同步与传输」后面，比挂在页面最底部合理。
         int at = indexOfTitled(screen, "浏览");
@@ -836,8 +861,11 @@ final class SettingsInjector {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
     }
 
-    private static void toast(Context ctx, String msg) {
-        try {
+    private static String modeText(boolean sync) {
+        return sync ? "开（本地删除会同步删除云端）" : "关（只备份，云端只增不删）";
+    }
+
+    private static void toast(Context ctx, String msg) {        try {
             Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show();
         } catch (Throwable ignored) {
         }
@@ -853,6 +881,7 @@ final class SettingsInjector {
         boolean charge = false;
         boolean videos = true;
         boolean enabled = false;
+        boolean syncMode = false;
         String status = "";
 
         static Cfg load(Context ctx) {
@@ -865,12 +894,14 @@ final class SettingsInjector {
             c.charge = Prefs.chargeOnly(ctx);
             c.videos = Prefs.includeVideos(ctx);
             c.enabled = Prefs.enabled(ctx);
+            c.syncMode = Prefs.syncMode(ctx);
             c.status = nz(Prefs.lastResult(ctx));
             return c;
         }
 
         void save(Context ctx) {
             Prefs.save(ctx, url, user, pass, root, wifi, charge, videos, enabled);
+            Prefs.setSyncMode(ctx, syncMode);
         }
 
         private static String nz(String s) {

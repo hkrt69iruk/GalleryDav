@@ -106,7 +106,7 @@ public final class WebDavClient {
         return r.code;
     }
 
-    /** 重命名/移动（用于改名、回收站镜像）。 */
+    /** 重命名/移动（保留给后续的回收站镜像用）。 */
     public int move(String fromRemotePath, String toRemotePath) throws IOException {
         Map<String, String> h = new HashMap<>();
         h.put("Destination", url(toRemotePath));
