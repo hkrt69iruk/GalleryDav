@@ -109,10 +109,13 @@ dependencies {
     compileOnly("androidx.annotation:annotation:1.10.0")
 }
 
-// 纯 Java 模块：把 AGP 9 内置 Kotlin 带进来的 stdlib 从运行时依赖里摘掉
+// 纯 Java 模块：把 AGP 9 内置 Kotlin 带进来的 stdlib 只从运行时依赖里摘掉，
+// 编译类路径保留，否则 javac 解析 libxposed 的 Kotlin 注解时会报 unknown enum constant
 configurations.configureEach {
-    exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib")
-    exclude(group = "org.jetbrains", module = "annotations")
+    if (name.endsWith("RuntimeClasspath")) {
+        exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib")
+        exclude(group = "org.jetbrains", module = "annotations")
+    }
 }
 
 // =============================================================================
