@@ -33,8 +33,12 @@ import java.util.concurrent.TimeUnit;
  */
 public final class SyncDaemon {
 
-    /** 进程起来后多久做第一次兜底对账。 */
-    private static final long FIRST_DELAY_MS = 5_000L;
+    /** 进程起来后多久做第一次兜底对账。开机自启时网络往往还没通，留出余量。 */
+    private static final long FIRST_DELAY_MS = 20_000L;
+    /** 下载列目录失败后的重试间隔：开机瞬间 DNS / 路由没起来，先别急着记失败。 */
+    private static final long[] DOWN_RETRY_MS = {10_000L, 30_000L, 60_000L};
+    /** 网络未就绪时最多等多久；超时就硬跑，避免个别网络永远拿不到 VALIDATED 导致完全停摆。 */
+    private static final long NET_WAIT_MAX_MS = 60_000L;
     /** 兜底对账周期。 */
     private static final long FALLBACK_MS = 60 * 60 * 1000L;
     /** 开了「下载云端新增」时的兜底周期：WebDAV 没有推送，只能主动轮询云端。 */
@@ -48,6 +52,10 @@ public final class SyncDaemon {
     private static volatile boolean running;
     private static volatile String progress = "";
     private static volatile boolean waitingCondition;
+    /** 还剩几次下载重试（只在「列目录失败」时消耗）。 */
+    private static volatile int downRetryLeft = DOWN_RETRY_MS.length;
+    /** 本轮开始等网络的时刻（elapsedRealtime，0 表示没在等）。 */
+    private static volatile long netWaitSince;
 
     private static ScheduledExecutorService exec;
     private static ScheduledFuture<?> debounce;
@@ -210,6 +218,7 @@ public final class SyncDaemon {
 
     /** 设置页「立即同步」：全量扫描 + 只传有变化的，无视开关与间隔。 */
     public static void trigger(final Context c, final boolean toast) {
+        downRetryLeft = DOWN_RETRY_MS.length;
         Runnable job = () -> runOnce(ctx() != null ? ctx() : c, toast);
         if (exec != null) {
             try {
@@ -258,6 +267,51 @@ public final class SyncDaemon {
         }
     }
 
+    /**
+     * 网络是否真的能用：默认网络存在且能力含 INTERNET + VALIDATED。
+     * 开机后「Wi-Fi 图标已亮但 DNS / 路由还没通」很常见，只看传输类型会把
+     * 这种瞬时状态当成真错误，于是设置页里出现莫名其妙的「下载失败」。
+     */
+    private static boolean networkReady(Context c) {
+        try {
+            ConnectivityManager cm = c.getSystemService(ConnectivityManager.class);
+            if (cm == null) {
+                return true;
+            }
+            Network n = cm.getActiveNetwork();
+            if (n == null) {
+                return false;
+            }
+            NetworkCapabilities cap = cm.getNetworkCapabilities(n);
+            if (cap == null) {
+                return false;
+            }
+            return cap.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    && cap.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    /** 列目录失败后按背退间隔再跑一轮（只补下载，上传那部分因为账本去重开销可忽略）。 */
+    private static void scheduleDownloadRetry(final Context c, long delayMs) {
+        if (exec == null) {
+            return;
+        }
+        try {
+            exec.schedule(() -> {
+                try {
+                    if (shouldAutoRun()) {
+                        runOnce(ctx() != null ? ctx() : c, false);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }, Math.max(1000L, delayMs), TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            Diag.log(c, "sched-err", "下载重试排程失败：" + t);
+        }
+    }
+
     private static void runOnce(Context c, boolean toast) {
         if (c == null) {
             Diag.log(null, "run-err", "Context 为空，跳过本轮");
@@ -287,6 +341,31 @@ public final class SyncDaemon {
             }
             running = true;
         }
+        // 网络没就绪就不开跑：否则上传可能因为没有待传项而「看起来成功」，
+        // 下载却会因为列目录失败记一条假错误。
+        if (!networkReady(c)) {
+            long now = android.os.SystemClock.elapsedRealtime();
+            if (netWaitSince == 0) {
+                netWaitSince = now;
+            }
+            if (now - netWaitSince < NET_WAIT_MAX_MS) {
+                if (!waitingCondition) {
+                    waitingCondition = true;
+                    ConditionWatcher.arm(c);
+                }
+                Diag.log(c, "run-wait", "网络未就绪，等待联网后补跑");
+                if (toast) {
+                    toast(c, "网络还没就绪，联网后自动继续");
+                }
+                synchronized (LOCK) {
+                    running = false;
+                }
+                return;
+            }
+            // 等太久了：可能这网络拿不到 VALIDATED，硬跑一轮，失败交给重试机制
+            Diag.log(c, "run-wait", "等网络超时，先按现状跑一轮");
+        }
+        netWaitSince = 0;
         waitingCondition = false;
         ConditionWatcher.disarm(c);
 
@@ -331,18 +410,32 @@ public final class SyncDaemon {
                         }
                     }, ledger);
                     progress = "";
-                    String dl;
+                    String dl = null;
                     if (!d.listed) {
-                        dl = "扫描 0 · 下载 0 · 跳过 0 · 失败 1（列目录：" + d.lastError + "）";
+                        // 列目录失败：多半是网络刚起来（DNS / 路由没通）或服务端瞬时 5xx。
+                        // 先按背退间隔静默重试，别把假失败写进设置页覆盖上一条成功记录。
+                        if (downRetryLeft > 0) {
+                            long wait = DOWN_RETRY_MS[DOWN_RETRY_MS.length - downRetryLeft];
+                            downRetryLeft--;
+                            Diag.log(c, "down-retry", "列目录失败，" + (wait / 1000L)
+                                    + " 秒后重试：" + d.lastError);
+                            scheduleDownloadRetry(c, wait);
+                        } else {
+                            downRetryLeft = DOWN_RETRY_MS.length;
+                            dl = "扫描 0 · 下载 0 · 跳过 0 · 失败 1（列目录：" + d.lastError + "）";
+                        }
                     } else {
+                        downRetryLeft = DOWN_RETRY_MS.length;
                         // 与上传行同构：扫描 · 下载 · 跳过 · 失败（0 也显示，便于确认跑过）
                         dl = "扫描 " + d.remoteFiles
                                 + " · 下载 " + d.downloaded
                                 + " · 跳过 " + d.skipped
                                 + " · 失败 " + d.failed;
                     }
-                    Prefs.recordDownload(c, dl);
-                    message = message + " · " + dl;
+                    if (dl != null) {
+                        Prefs.recordDownload(c, dl);
+                        message = message + " · " + dl;
+                    }
                 } catch (Throwable t) {
                     progress = "";
                     String dl = "异常：" + SyncEngine.shortError(t);

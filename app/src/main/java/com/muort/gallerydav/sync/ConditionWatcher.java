@@ -32,22 +32,26 @@ final class ConditionWatcher {
         }
         armed = true;
         try {
-            if (Prefs.wifiOnly(c)) {
-                ConnectivityManager cm = c.getSystemService(ConnectivityManager.class);
-                NetworkRequest req = new NetworkRequest.Builder()
-                        .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                        .build();
+            ConnectivityManager cm = c.getSystemService(ConnectivityManager.class);
+            if (cm != null) {
+                // 仅 Wi-Fi 时等 Wi-Fi 传输可用；否则只要有网（含开机后网络刚恢复）就补跑
+                NetworkRequest.Builder b = new NetworkRequest.Builder();
+                if (Prefs.wifiOnly(c)) {
+                    b.addTransportType(NetworkCapabilities.TRANSPORT_WIFI);
+                } else {
+                    b.addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+                }
                 netCb = new ConnectivityManager.NetworkCallback() {
                     @Override
                     public void onAvailable(Network network) {
-                        Diag.log(c, "cond", "Wi-Fi 已连接，补跑同步");
+                        Diag.log(c, "cond", "网络已就绪，补跑同步");
                         fire(c);
                     }
                 };
-                cm.registerNetworkCallback(req, netCb);
+                cm.registerNetworkCallback(b.build(), netCb);
             }
         } catch (Throwable t) {
-            Diag.log(c, "cond-err", "Wi-Fi 监听失败：" + t);
+            Diag.log(c, "cond-err", "网络监听失败：" + t);
         }
         try {
             if (Prefs.chargeOnly(c)) {
