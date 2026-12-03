@@ -73,22 +73,19 @@ public final class MediaScanner {
         public boolean cancelled;
     }
 
-    private static final StringBuilder DIAG = new StringBuilder();
+    // 设置页可能在后台上传期间独立扫描，两轮诊断分别记录。
+    private static final ThreadLocal<StringBuilder> DIAG = ThreadLocal.withInitial(StringBuilder::new);
 
     private MediaScanner() {
     }
 
     /** 上一次扫描做了什么（多路尝试的结果、异常、列索引）。 */
     public static String lastDiag() {
-        synchronized (DIAG) {
-            return DIAG.toString();
-        }
+        return DIAG.get().toString();
     }
 
     private static void diag(String s) {
-        synchronized (DIAG) {
-            DIAG.append(s).append('\n');
-        }
+        DIAG.get().append(s).append('\n');
     }
 
     /**
@@ -97,9 +94,7 @@ public final class MediaScanner {
      * @return 概况（条数、是否完整遍历、是否被取消）
      */
     public static Scan stream(Context context, boolean includeVideos, Sink sink) {
-        synchronized (DIAG) {
-            DIAG.setLength(0);
-        }
+        DIAG.get().setLength(0);
         diag("sdk=" + Build.VERSION.SDK_INT
                 + " pkg=" + context.getPackageName()
                 + " uid=" + android.os.Process.myUid()

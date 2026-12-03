@@ -9,6 +9,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.Calendar;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 
 /** 一次同步运行：扫描 MediaStore -> 比对账本 -> 上传到 WebDAV。 */
 public final class SyncEngine {
@@ -30,6 +33,7 @@ public final class SyncEngine {
         public int total;
         public int uploaded;
         public int skipped;
+        public int filtered;
         public int failed;
         public String message = "";
 
@@ -55,7 +59,8 @@ public final class SyncEngine {
                 conn.insecure);
         final Ledger ledger = new Ledger(context, Prefs.ledgerName(conn.id));
 
-        final Run st = new Run(context, client, Prefs.root(context), ledger, cb, r);
+        Set<String> backupAlbums = Prefs.backupAlbumKeys(context);
+        final Run st = new Run(context, client, Prefs.root(context), ledger, cb, r, backupAlbums);
         st.snap = ledger.snapshot();
         st.now = System.currentTimeMillis();
 
@@ -71,11 +76,13 @@ public final class SyncEngine {
         // 只有「游标真的走到尾」才敢删：没走完 / 被取消时，"没扫到"不代表"已删除"。
         int remoteDeleted = 0;
         int delFailed = 0;
-        boolean deleteSkipped = false;
+        String deleteSkipped = null;
         boolean syncMode = Prefs.syncMode(context);
         if (syncMode) {
-            if (!scan.complete || scan.cancelled) {
-                deleteSkipped = true;
+            if (backupAlbums != null || Prefs.hasBackupAlbumFilter(context)) {
+                deleteSkipped = "启用了相册筛选";
+            } else if (!scan.complete || scan.cancelled) {
+                deleteSkipped = "扫描未完成";
             } else {
                 java.util.Map<Long, Ledger.Entry> after = ledger.snapshot();
                 for (java.util.Map.Entry<Long, Ledger.Entry> e : after.entrySet()) {
@@ -87,6 +94,10 @@ public final class SyncEngine {
                         continue;
                     }
                     if (remoteDeleted >= DELETE_BUDGET) {
+                        break;
+                    }
+                    if (Prefs.hasBackupAlbumFilter(context)) {
+                        deleteSkipped = "启用了相册筛选";
                         break;
                     }
                     // 下载回来的条目 remote 带 down: 前缀，真正要删的是前缀后面那段
@@ -116,10 +127,14 @@ public final class SyncEngine {
                 .append(" · 上传 ").append(r.uploaded)
                 .append(" · 跳过 ").append(r.skipped)
                 .append(" · 失败 ").append(r.failed);
+        if (backupAlbums != null) {
+            sb.append(" · 相册筛选跳过 ").append(r.filtered);
+        }
         if (syncMode) {
-            if (deleteSkipped) {
-                sb.append(" · 删远端 跳过（扫描未完成）");
-            } else {
+            if (deleteSkipped != null) {
+                sb.append(" · 删远端已暂停（").append(deleteSkipped).append('）');
+            }
+            if (deleteSkipped == null || remoteDeleted > 0 || delFailed > 0) {
                 sb.append(" · 删远端 ").append(remoteDeleted);
                 if (delFailed > 0) {
                     sb.append("（失败 ").append(delFailed).append("）");
@@ -142,6 +157,7 @@ public final class SyncEngine {
         final Ledger ledger;
         final Callback cb;
         final Result r;
+        final Set<String> backupAlbums;
         final java.util.Set<Long> alive = new java.util.HashSet<>();
 
         java.util.Map<Long, Ledger.Entry> snap = java.util.Collections.emptyMap();
@@ -149,13 +165,15 @@ public final class SyncEngine {
         int done;
         String lastError;
 
-        Run(Context ctx, WebDavClient client, String root, Ledger ledger, Callback cb, Result r) {
+        Run(Context ctx, WebDavClient client, String root, Ledger ledger, Callback cb, Result r,
+            Set<String> backupAlbums) {
             this.ctx = ctx;
             this.client = client;
             this.root = root;
             this.ledger = ledger;
             this.cb = cb;
             this.r = r;
+            this.backupAlbums = backupAlbums;
         }
 
         @Override
@@ -165,6 +183,10 @@ public final class SyncEngine {
             }
             done++;
             alive.add(item.id);
+            if (backupAlbums != null && !backupAlbums.contains(backupAlbumKey(item))) {
+                r.filtered++;
+                return true;
+            }
 
             String album = albumOf(item);
             String[] ymd = ymd(item.bestTimestamp());
@@ -236,6 +258,42 @@ public final class SyncEngine {
                 cb.onProgress(done, 0, item.name);
             }
         }
+    }
+
+    /** 设置页可选择相册，即使当前关闭了视频上传。键用于筛选，值用于展示。 */
+    public static Map<String, String> listBackupAlbums(Context context) {
+        Map<String, String> albums = new TreeMap<>();
+        MediaScanner.stream(context, true, item -> {
+            if (!underDownloadDir(item.relativePath)) {
+                String key = backupAlbumKey(item);
+                albums.putIfAbsent(key, key.startsWith("path:") ? key.substring(5) : albumOf(item));
+            }
+            return true;
+        });
+        return albums;
+    }
+
+    static String backupAlbumKey(MediaScanner.Item item) {
+        String path = backupAlbumPath(item.relativePath);
+        if (!path.isEmpty()) {
+            return "path:" + path;
+        }
+        return "bucket:" + (TextUtils.isEmpty(item.bucket) ? "" : item.bucket);
+    }
+
+    private static String backupAlbumPath(String path) {
+        if (path == null) {
+            return "";
+        }
+        int start = 0;
+        int end = path.length();
+        while (start < end && path.charAt(start) == '/') {
+            start++;
+        }
+        while (end > start && path.charAt(end - 1) == '/') {
+            end--;
+        }
+        return path.substring(start, end);
     }
 
     /** 下载落地目录（Pictures/GalleryDav）里的文件不参与上传，防止自己跟自己同步。 */

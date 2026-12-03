@@ -3,6 +3,9 @@ package com.muort.gallerydav;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import java.util.HashSet;
+import java.util.Set;
+
 /**
  * 同步配置。
  *
@@ -20,6 +23,7 @@ public final class Prefs {
     public static final String K_WIFI_ONLY = "wifi_only";
     public static final String K_CHARGE_ONLY = "charge_only";
     public static final String K_VIDEOS = "videos";
+    private static final String K_BACKUP_ALBUMS = "backup_albums";
     public static final String K_ENABLED = "enabled";
     public static final String K_LAST_RESULT = "last_result";
     public static final String K_LAST_AT = "last_at";
@@ -100,6 +104,26 @@ public final class Prefs {
 
     public static boolean includeVideos(Context c) {
         return sp(c).getBoolean(K_VIDEOS, true);
+    }
+
+    /** 未设置时备份全部相册，保留旧版行为。 */
+    public static Set<String> backupAlbumKeys(Context c) {
+        Set<String> keys = sp(c).getStringSet(K_BACKUP_ALBUMS, null);
+        return keys == null ? null : new HashSet<>(keys);
+    }
+
+    public static boolean hasBackupAlbumFilter(Context c) {
+        return sp(c).contains(K_BACKUP_ALBUMS);
+    }
+
+    public static void setBackupAlbumKeys(Context c, Set<String> keys) {
+        SharedPreferences.Editor editor = sp(c).edit();
+        if (keys == null) {
+            editor.remove(K_BACKUP_ALBUMS);
+        } else {
+            editor.putStringSet(K_BACKUP_ALBUMS, new HashSet<>(keys));
+        }
+        editor.apply();
     }
 
     public static boolean enabled(Context c) {

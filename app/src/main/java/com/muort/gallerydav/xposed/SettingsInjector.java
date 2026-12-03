@@ -28,9 +28,12 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.ArrayAdapter;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -38,10 +41,16 @@ import android.widget.Toast;
 import com.muort.gallerydav.Prefs;
 import com.muort.gallerydav.sync.Diag;
 import com.muort.gallerydav.sync.SyncDaemon;
+import com.muort.gallerydav.sync.SyncEngine;
 import com.muort.gallerydav.sync.WebDavClient;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import io.github.libxposed.api.XposedInterface;
@@ -102,6 +111,7 @@ final class SettingsInjector {
     private static final String K_WIFI = "gdav_wifi";
     private static final String K_CHARGE = "gdav_charge";
     private static final String K_VIDEO = "gdav_video";
+    private static final String K_ALBUMS = "gdav_backup_albums";
     private static final String K_AUTO = "gdav_auto";
     private static final String K_SYNC = "gdav_sync_now";
     private static final String K_PROBE = "gdav_probe";
@@ -337,7 +347,7 @@ final class SettingsInjector {
 
         // --- 同步模式（语义对齐相册官方的「同步模式 / 备份模式」，原生开关样式） ---
         final Object pMode = boolRow(ctx, "同步模式", K_MODE,
-                "本地删除会同步删除云端", cfg.syncMode);
+                deletionSummary(ctx), cfg.syncMode);
         bindBool(ctx, pMode, cfg.syncMode, value -> {
             // 注意：这里一律读 Prefs（当前连接/全局），不读注入时的 cfg 镜像——
             // 切换「云提供商」后 cfg 已经过期，用旧值判断会把旧连接的字段写回去。
@@ -352,7 +362,7 @@ final class SettingsInjector {
                 lastModeHint = 0;
             }
             Prefs.setSyncMode(ctx, value);
-            toast(ctx, value ? "同步模式：本地删除会删云端" : "备份模式：云端只增不删");
+            toast(ctx, value ? deletionSummary(ctx) : "备份模式：云端只增不删");
             return true;
         });
 
@@ -386,6 +396,12 @@ final class SettingsInjector {
             Prefs.sp(ctx).edit().putBoolean(Prefs.K_VIDEOS, value).apply();
             return true;
         });
+
+        final Object pAlbums = row(ctx);
+        title(pAlbums, "备份相册");
+        key(pAlbums, K_ALBUMS);
+        summary(pAlbums, backupAlbumsSummary(ctx));
+        click(ctx, pAlbums, () -> loadBackupAlbums(ctx, pAlbums, pMode));
 
         final Object pAuto = boolRow(ctx, "自动同步", K_AUTO,
                 "拍照或保存后自动上传", cfg.enabled);
@@ -475,7 +491,8 @@ final class SettingsInjector {
         // --- 组装 ---
         // 注意顺序：COUI 的分组必须先 attach 到页面，再往里塞子项，
         // 反过来（先塞子项再挂分组）会直接抛异常，整块就消失了。
-        Object[] rows = {pProvider, pMode, pDown, pWifi, pCharge, pVideo, pAuto, pSync, pProbe, pStatus, pStatusDown};
+        Object[] rows = {pProvider, pMode, pDown, pWifi, pCharge, pVideo, pAlbums, pAuto, pSync, pProbe,
+                pStatus, pStatusDown};
 
         // 位置：优先按相册自己的分类 key 定位（比标题文案稳），插到「浏览」分组之前，
         // 也就是「同步与传输」后面，比挂在页面最底部合理。
@@ -2034,6 +2051,142 @@ final class SettingsInjector {
         }
         String user = conn.user == null ? "" : conn.user.trim();
         return user.isEmpty() ? url : url + " · " + user;
+    }
+
+    private static String backupAlbumsSummary(Context ctx) {
+        Set<String> selected = Prefs.backupAlbumKeys(ctx);
+        return selected == null ? "全部相册" : "已选 " + selected.size() + " 个相册";
+    }
+
+    private static String deletionSummary(Context ctx) {
+        return Prefs.hasBackupAlbumFilter(ctx) ? "已指定备份相册，同步删除已暂停" : "本地删除会同步删除云端";
+    }
+
+    private static void loadBackupAlbums(Context ctx, Object pref, Object modePref) {
+        toast(ctx, "正在读取相册…");
+        Handler main = new Handler(Looper.getMainLooper());
+        new Thread(() -> {
+            Map<String, String> albums;
+            try {
+                albums = SyncEngine.listBackupAlbums(ctx);
+            } catch (RuntimeException e) {
+                main.post(() -> toast(ctx, "读取本地相册失败"));
+                return;
+            }
+            main.post(() -> {
+                if (ctx instanceof android.app.Activity activity
+                        && (activity.isFinishing() || activity.isDestroyed())) {
+                    return;
+                }
+                try {
+                    showBackupAlbums(ctx, pref, modePref, albums);
+                } catch (WindowManager.BadTokenException ignored) {
+                    // 读取期间离开了设置页。
+                }
+            });
+        }, "gdav-backup-albums").start();
+    }
+
+    private static void showBackupAlbums(Context ctx, Object pref, Object modePref, Map<String, String> albums) {
+        Set<String> saved = Prefs.backupAlbumKeys(ctx);
+        if (saved != null) {
+            for (String key : saved) {
+                int prefixEnd = key.indexOf(':');
+                String label = key.substring(prefixEnd + 1);
+                albums.putIfAbsent(key, (label.isEmpty() ? "其他相册" : label) + "（当前不可见）");
+            }
+        }
+        List<String> keys = new ArrayList<>(albums.keySet());
+        List<String> labels = new ArrayList<>(albums.values());
+
+        Dialog dialog = new Dialog(ctx);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout panel = new LinearLayout(ctx);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        int padding = dp(ctx, 20);
+        panel.setPadding(padding, padding, padding, dp(ctx, 12));
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(themeColor(ctx, android.R.attr.colorBackground, 0xFFFFFFFF));
+        background.setCornerRadius(dp(ctx, 16));
+        panel.setBackground(background);
+
+        TextView heading = new TextView(ctx);
+        heading.setText("备份相册");
+        heading.setTextSize(18f);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        panel.addView(heading, matchWrap());
+
+        CheckBox all = new CheckBox(ctx);
+        all.setText("全部相册");
+        all.setChecked(saved == null);
+        panel.addView(all, matchWrap());
+
+        TextView hint = new TextView(ctx);
+        hint.setText(keys.isEmpty() ? "暂未读取到本地相册" : "指定相册仅影响上传，并暂停同步删除");
+        panel.addView(hint, matchWrap());
+
+        ListView list = new ListView(ctx);
+        list.setChoiceMode(ListView.CHOICE_MODE_MULTIPLE);
+        list.setAdapter(new ArrayAdapter<>(ctx, android.R.layout.simple_list_item_multiple_choice, labels));
+        if (saved != null) {
+            for (int i = 0; i < keys.size(); i++) {
+                list.setItemChecked(i, saved.contains(keys.get(i)));
+            }
+        }
+        int maxHeight = Math.min(dp(ctx, 320), ctx.getResources().getDisplayMetrics().heightPixels / 2);
+        panel.addView(list, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.min(maxHeight, dp(ctx, Math.min(keys.size(), 8) * 55))));
+        list.setEnabled(!all.isChecked());
+        list.setAlpha(all.isChecked() ? 0.45f : 1f);
+        all.setOnCheckedChangeListener((button, checked) -> {
+            list.setEnabled(!checked);
+            list.setAlpha(checked ? 0.45f : 1f);
+        });
+        all.setEnabled(!keys.isEmpty() || saved != null);
+
+        LinearLayout buttons = new LinearLayout(ctx);
+        buttons.setGravity(Gravity.END);
+        TextView cancel = new TextView(ctx);
+        cancel.setText("取消");
+        cancel.setPadding(dp(ctx, 12), dp(ctx, 12), dp(ctx, 12), dp(ctx, 12));
+        buttons.addView(cancel);
+        TextView save = new TextView(ctx);
+        save.setText("保存");
+        save.setTypeface(Typeface.DEFAULT_BOLD);
+        save.setPadding(dp(ctx, 12), dp(ctx, 12), dp(ctx, 12), dp(ctx, 12));
+        buttons.addView(save);
+        panel.addView(buttons, matchWrap());
+
+        cancel.setOnClickListener(v -> dialog.dismiss());
+        save.setOnClickListener(v -> {
+            Set<String> selection = null;
+            if (!all.isChecked()) {
+                selection = new HashSet<>();
+                for (int i = 0; i < keys.size(); i++) {
+                    if (list.isItemChecked(i)) {
+                        selection.add(keys.get(i));
+                    }
+                }
+                if (selection.isEmpty()) {
+                    toast(ctx, "至少选择一个相册，或恢复全部相册");
+                    return;
+                }
+            }
+            Prefs.setBackupAlbumKeys(ctx, selection);
+            summary(pref, backupAlbumsSummary(ctx));
+            summary(modePref, deletionSummary(ctx));
+            dialog.dismiss();
+            toast(ctx, "备份相册已保存，下次上传生效");
+        });
+        dialog.setContentView(panel);
+        dialog.setOnDismissListener(d -> clearSelection(ctx));
+        dialog.show();
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(0));
+            int width = Math.min(ctx.getResources().getDisplayMetrics().widthPixels - dp(ctx, 48), dp(ctx, 420));
+            window.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
     }
 
     /** 单条连接配置：备注 + 地址 / 账号 / 密码 / 根目录 / 证书，多连接时可在此删除。 */
