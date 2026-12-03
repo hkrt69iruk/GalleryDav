@@ -125,7 +125,7 @@ jobs:
         else
           echo "未找到发布说明文件，使用默认模板"
           {
-            echo "## 相册 WebDAV 同步 ${VERSION_NAME}"
+            echo "## ColorOS相册云同步 ${VERSION_NAME}"
             echo ""
             echo "### 下载"
             echo "点下方 APK 安装（已签名）。装完记得在 LSPosed 里启用模块，作用域勾上「相册」，然后强制停止相册。"
@@ -136,7 +136,7 @@ jobs:
             echo "- 系统：Android 10 (API 29) 及以上"
             echo ""
             echo "### 说明"
-            echo "- 模块没有启动界面，配置在「相册 → 设置」里。"
+            echo "- 模块没有启动界面，配置在「相册 → 设置 → 云同步」里。"
             echo "- 本版本为发布版，不写日志、不产生调试文件。"
           } > release_notes.md
         fi
@@ -233,7 +233,7 @@ jobs:
           fi
         else
           CAPTION=$(printf '%s\n%s' \
-            "相册 WebDAV 同步 ${TAG_NAME} 已发布" \
+            "ColorOS相册云同步 ${TAG_NAME} 已发布" \
             "<a href=\"${RELEASE_URL}\">${RELEASE_URL}</a>")
         fi
 

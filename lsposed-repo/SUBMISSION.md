@@ -14,7 +14,7 @@
 ### 模块信息
 
 - 包名：`io.github.muort521.gallerydav`
-- 名称：相册 WebDAV 同步
+- 名称：ColorOS相册云同步
 - 源码仓库：https://github.com/muort521/GalleryDav
 - 支持 / 反馈：https://github.com/muort521/GalleryDav/issues
 - 作用域：`com.coloros.gallery3d`（ColorOS 相册）
@@ -23,7 +23,7 @@
 
 ### 功能简介
 
-把 ColorOS 相册接上用户自建的 WebDAV：拍照后自动增量上传，云端新增可反向拉回本地相册；配置项注入相册「设置」页，与原生设置项同款样式；模块自身无 Activity / Service / 权限声明，同步逻辑运行在相册进程内。
+把 ColorOS 相册接上用户自建的 WebDAV/云盘：拍照后自动增量上传，云端新增可反向拉回本地相册；配置项注入相册「设置 → 云同步」，与原生设置项同款样式；模块自身无 Activity / Service / 权限声明，同步逻辑运行在相册进程内。
 
 ### 其它
 
@@ -46,7 +46,7 @@
 
 ## 3. 拿到仓库后要做的（仓库由 bot 创建并邀请你为 maintainer）
 
-1. 仓库名必须是包名，Description 填模块名「相册 WebDAV 同步」，Homepage 填 issues 页。
+1. 仓库名必须是包名，Description 填模块名「ColorOS相册云同步」，Homepage 填 issues 页。
 2. 上传 `lsposed-repo/SUMMARY` 与 `lsposed-repo/README.md`（截图可另放 `screenshots/` 并在 README 里引用）。
 3. 发第一个 Release：标签 `170-1.7.0`、标题 `1.7.0`、正文为更新日志、附件为 `GalleryDav-1.7.0.apk`。
 4. 之后每次发版按同样格式提交 Release，bot 会自动更新索引；索引更新后约 3 个工作日上架。

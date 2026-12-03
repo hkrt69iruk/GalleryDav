@@ -14,7 +14,7 @@ import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface;
 
 /**
- * 相册 WebDAV 同步 · LSPosed / Vector 现代 API 102 入口。
+ * ColorOS相册云同步 · LSPosed / Vector 现代 API 102 入口。
  *
  * 注入进 com.coloros.gallery3d 后做三件事：
  * 1. 启动 Toast 证明注入成功（仅主进程）；
