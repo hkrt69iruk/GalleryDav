@@ -1,6 +1,6 @@
 # ColorOS相册云同步
 
-LSPosed 模块：把 WebDAV/云盘 相册同步注入 ColorOS / OPPO 相册设置页，照片和视频自动备份到自己搭建的 WebDAV 服务器，无需第三方 App，不申请任何权限。
+LSPosed 模块：把 WebDAV/云盘 相册同步注入 ColorOS / OPPO 相册设置页，照片和视频自动备份到自己的 WebDAV/云盘 服务器，无需第三方 App，不申请任何权限。
 
 ## 功能特性
 
