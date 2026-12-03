@@ -1,12 +1,17 @@
 package com.muort.gallerydav.xposed;
 
+import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
@@ -20,6 +25,8 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -147,6 +154,8 @@ final class SettingsInjector {
     private static volatile Object providerPref;
     /** 当前云提供商 id（暂时只有 webdav）。 */
     private static volatile String providerId = "webdav";
+    /** 上次建下拉项时的连接签名（id + 备注），用来判断要不要重建列表。 */
+    private static volatile String providerSig;
 
     /** 「上次上传」/「上次下载」两行，配合同步线程做实时刷新。 */
     private static volatile Object statusPref;
@@ -308,18 +317,31 @@ final class SettingsInjector {
         title(cat, "云同步");
         key(cat, CAT_KEY);
 
-        // --- 云提供商（右侧显示当前提供商 + 上下箭头；点右侧切换，点其它进第二页） ---
+        // --- 云提供商（右侧显示当前连接的备注 + 上下箭头；点右侧切换，点其它进第二页） ---
+        java.util.List<Prefs.Conn> conns = Prefs.connections(ctx);
+        String[] connNames = new String[conns.size()];
+        String[] connIds = new String[conns.size()];
+        for (int i = 0; i < conns.size(); i++) {
+            connNames[i] = conns.get(i).label();
+            connIds[i] = conns.get(i).id;
+        }
+        final String curConnId = Prefs.currentId(ctx);
         final Object pProvider = menuRow(ctx, "云提供商", K_PROVIDER,
-                new String[]{"WebDAV"}, new String[]{"webdav"}, "webdav");
+                connNames, connIds, curConnId);
         activeCfg = cfg;
         activeCtx = ctx;
         providerPref = pProvider;
+        providerSig = null;
+        // 先把当前这批连接记成签名，后续巡检只在连接增删改时才重建下拉项
+        refreshProviderEntries(ctx, false);
 
         // --- 同步模式（语义对齐相册官方的「同步模式 / 备份模式」，原生开关样式） ---
         final Object pMode = boolRow(ctx, "同步模式", K_MODE,
                 "本地删除会同步删除云端", cfg.syncMode);
         bindBool(ctx, pMode, cfg.syncMode, value -> {
-            if (value && !cfg.syncMode) {
+            // 注意：这里一律读 Prefs（当前连接/全局），不读注入时的 cfg 镜像——
+            // 切换「云提供商」后 cfg 已经过期，用旧值判断会把旧连接的字段写回去。
+            if (value && !Prefs.syncMode(ctx)) {
                 // 开启是破坏性动作：10 秒内再点一次才生效
                 long now = System.currentTimeMillis();
                 if (now - lastModeHint > 10_000L) {
@@ -329,7 +351,6 @@ final class SettingsInjector {
                 }
                 lastModeHint = 0;
             }
-            cfg.syncMode = value;
             Prefs.setSyncMode(ctx, value);
             toast(ctx, value ? "同步模式：本地删除会删云端" : "备份模式：云端只增不删");
             return true;
@@ -339,7 +360,6 @@ final class SettingsInjector {
         final Object pDown = boolRow(ctx, "下载云端新增", K_DOWN,
                 "拉取云端新增的图片和视频", cfg.download);
         bindBool(ctx, pDown, cfg.download, value -> {
-            cfg.download = value;
             Prefs.setDownload(ctx, value);
             toast(ctx, value ? "已开启：下次同步会拉取云端新增" : "已关闭云端下载");
             return true;
@@ -349,32 +369,28 @@ final class SettingsInjector {
         final Object pWifi = boolRow(ctx, "仅 Wi-Fi 上传", K_WIFI,
                 "移动数据下不传输", cfg.wifi);
         bindBool(ctx, pWifi, cfg.wifi, value -> {
-            cfg.wifi = value;
-            cfg.save(ctx);
+            Prefs.sp(ctx).edit().putBoolean(Prefs.K_WIFI_ONLY, value).apply();
             return true;
         });
 
         final Object pCharge = boolRow(ctx, "仅充电时后台同步", K_CHARGE,
                 "不充电时暂停后台同步", cfg.charge);
         bindBool(ctx, pCharge, cfg.charge, value -> {
-            cfg.charge = value;
-            cfg.save(ctx);
+            Prefs.sp(ctx).edit().putBoolean(Prefs.K_CHARGE_ONLY, value).apply();
             return true;
         });
 
         final Object pVideo = boolRow(ctx, "包含视频", K_VIDEO,
                 "视频也参与同步", cfg.videos);
         bindBool(ctx, pVideo, cfg.videos, value -> {
-            cfg.videos = value;
-            cfg.save(ctx);
+            Prefs.sp(ctx).edit().putBoolean(Prefs.K_VIDEOS, value).apply();
             return true;
         });
 
         final Object pAuto = boolRow(ctx, "自动同步", K_AUTO,
                 "拍照或保存后自动上传", cfg.enabled);
         bindBool(ctx, pAuto, cfg.enabled, value -> {
-            cfg.enabled = value;
-            cfg.save(ctx);
+            Prefs.sp(ctx).edit().putBoolean(Prefs.K_ENABLED, value).apply();
             toast(ctx, value ? "自动同步已开启" : "自动同步已关闭");
             return true;
         });
@@ -385,7 +401,7 @@ final class SettingsInjector {
         key(pSync, K_SYNC);
         summary(pSync, "点此执行一次");
         click(ctx, pSync, () -> {
-            if (cfg.url.isEmpty()) {
+            if (!Prefs.configured(ctx)) {
                 toast(ctx, "请先填写 WebDAV 地址");
                 return;
             }
@@ -403,18 +419,19 @@ final class SettingsInjector {
         key(pProbe, K_PROBE);
         summary(pProbe, "点此校验地址与账号");
         click(ctx, pProbe, () -> {
-            if (cfg.url.isEmpty()) {
+            Prefs.Conn pc = Prefs.current(ctx);
+            if (pc.url == null || pc.url.trim().isEmpty()) {
                 toast(ctx, "请先填写 WebDAV 地址");
                 return;
             }
             toast(ctx, "正在连接…");
-            final String url = cfg.url;
-            final String user = cfg.user;
-            final String pass = cfg.pass;
+            final String url = pc.url;
+            final String user = pc.user;
+            final String pass = pc.pass;
             new Thread(() -> {
                 String result;
                 try {
-                    WebDavClient client = new WebDavClient(url, user, pass);
+                    WebDavClient client = new WebDavClient(ctx, url, user, pass, pc.insecure);
                     int code = client.probe();
                     result = "连接成功（HTTP " + code + "）";
                 } catch (Throwable t) {
@@ -872,7 +889,103 @@ final class SettingsInjector {
             }
         } catch (Throwable ignored) {
         }
+        checkProviderSwitch(ctx);
         rv.postDelayed(() -> watchRows(ctx, rv), 300L);
+    }
+
+    /**
+     * 连接列表变了（新增 / 删除 / 改备注）就重建「云提供商」的下拉项，
+     * 同时把右侧文本刷成当前连接的备注。
+     */
+    private static void refreshProviderEntries(final Context ctx, boolean force) {
+        Object p = providerPref;
+        if (p == null || ctx == null) {
+            return;
+        }
+        try {
+            java.util.List<Prefs.Conn> conns = Prefs.connections(ctx);
+            if (conns == null || conns.isEmpty()) {
+                return;
+            }
+            String[] names = new String[conns.size()];
+            String[] ids = new String[conns.size()];
+            StringBuilder sig = new StringBuilder();
+            for (int i = 0; i < conns.size(); i++) {
+                Prefs.Conn c = conns.get(i);
+                names[i] = c.label();
+                ids[i] = c.id;
+                sig.append(c.id).append('=').append(names[i]).append('\u0001');
+            }
+            String s = sig.toString();
+            if (!force && s.equals(providerSig)) {
+                return;
+            }
+            providerSig = s;
+            call(p, "setEntryValues", CharSequence[].class, ids);
+            call(p, "setEntries", CharSequence[].class, names);
+            String cur = Prefs.currentId(ctx);
+            call(p, "setValue", String.class, cur);
+            try {
+                p.getClass().getMethod("notifyChanged").invoke(p);
+            } catch (Throwable ignored) {
+            }
+            Cfg nc = Cfg.load(ctx);
+            activeCfg = nc;
+            Method assign = findMethod(p.getClass(), "setAssignment", 1);
+            if (assign != null) {
+                try {
+                    assign.invoke(p, shortLabel(nc.label()));
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable t) {
+            Lg.e(GalleryDavEntry.TAG, "刷新连接下拉失败", t);
+        }
+    }
+
+    /** 右侧那一小段文本宽度有限，备注太长就截断，完整名字在下拉里能看到。 */
+    private static String shortLabel(String s) {
+        String t = s == null ? "" : s.trim();
+        if (t.isEmpty()) {
+            return "WebDAV";
+        }
+        return t.length() <= 14 ? t : t.substring(0, 14) + "…";
+    }
+
+    /**
+     * 相册原生下拉选完后它自己只改 preference 的 value，不会通知我们。
+     * 这里巡检当前 value，和 Prefs 里的 currentId 不一致就真正切过去：
+     * 换配置、换账本、把右侧文本刷成备注，再让同步器收手后按新连接重跑。
+     */
+    private static void checkProviderSwitch(final Context ctx) {
+        refreshProviderEntries(ctx, false);
+        Object p = providerPref;
+        if (p == null || ctx == null) {
+            return;
+        }
+        try {
+            Object v = p.getClass().getMethod("getValue").invoke(p);
+            String val = v == null ? "" : String.valueOf(v);
+            String cur = Prefs.currentId(ctx);
+            if (val.isEmpty() || val.equals(cur)) {
+                return;
+            }
+            Prefs.setCurrentId(ctx, val);
+            Cfg nc = Cfg.load(ctx);
+            activeCfg = nc;
+            providerId = val;
+            Method assign = findMethod(p.getClass(), "setAssignment", 1);
+            if (assign != null) {
+                try {
+                    assign.invoke(p, shortLabel(nc.label()));
+                } catch (Throwable ignored) {
+                }
+            }
+            // 切换后一律收掉旧轮：哪怕新连接还没填地址，也不能让旧连接继续跑完
+            SyncDaemon.switchConnection();
+            toast(ctx, "已切换到「" + nc.label() + "」，使用独立账本");
+        } catch (Throwable ignored) {
+        }
     }
 
     private static boolean hasRowTouch(View row) {
@@ -1679,7 +1792,7 @@ final class SettingsInjector {
             int maxWidth = Math.min(dm.widthPixels - dp(ctx, 48), dp(ctx, 400));
             WindowManager.LayoutParams lp = window.getAttributes();
             lp.width = maxWidth;
-            lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+            lp.height = (int) (dm.heightPixels * 0.92f);
             lp.gravity = Gravity.CENTER;
             window.setAttributes(lp);
         }
@@ -1783,34 +1896,13 @@ final class SettingsInjector {
         divLp.topMargin = dp(ctx, 18);
         card.addView(divider, divLp);
 
-        // 配置行（点击弹配置对话框）
-        LinearLayout row = new LinearLayout(ctx);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(ctx, 16), 0, dp(ctx, 16));
-
-        LinearLayout rowText = new LinearLayout(ctx);
-        rowText.setOrientation(LinearLayout.VERTICAL);
-        TextView rowTitle = new TextView(ctx);
-        rowTitle.setText("WebDAV 配置");
-        rowTitle.setTextSize(16f);
-        rowTitle.setTextColor(textColor);
-        rowText.addView(rowTitle, matchWrap());
-
-        final TextView sub = new TextView(ctx);
-        sub.setText(providerSummary(cfg));
-        sub.setTextSize(13f);
-        sub.setTextColor(subColor);
-        LinearLayout.LayoutParams subLp = matchWrap();
-        subLp.topMargin = dp(ctx, 3);
-        rowText.addView(sub, subLp);
-        row.addView(rowText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        View chevron = new BackArrow(ctx, subColor);
-        chevron.setRotation(180f);
-        row.addView(chevron, new LinearLayout.LayoutParams(dp(ctx, 16), dp(ctx, 16)));
-        row.setOnClickListener(v -> askWebDavConfig(ctx, cfg, () -> sub.setText(providerSummary(cfg))));
-        card.addView(row, matchWrap());
+        // 连接列表：一条连接一行，账本互相独立；点行进编辑，最后一行是新增
+        java.util.List<Prefs.Conn> conns = Prefs.connections(ctx);
+        final String curId = Prefs.currentId(ctx);
+        for (Prefs.Conn conn : conns) {
+            addConnRow(ctx, card, conn, conn.id.equals(curId), dialog);
+        }
+        addNewConnRow(ctx, card, dialog);
         list.addView(card, matchWrap());
 
         backBox.setOnClickListener(v -> dialog.dismiss());
@@ -1832,20 +1924,120 @@ final class SettingsInjector {
         dialog.show();
     }
 
-    private static String providerSummary(Cfg cfg) {
-        if (cfg == null) {
+    /** 二级页里一条连接：备注 + 地址·账号，当前那条带「当前」标记。 */
+    private static void addConnRow(final Context ctx, LinearLayout card, final Prefs.Conn conn,
+                                   boolean isCurrent, final Dialog dialog) {
+        final int textColor = themeColor(ctx, android.R.attr.textColorPrimary, 0xFF111111);
+        final int subColor = themeColor(ctx, android.R.attr.textColorSecondary, 0xFF9AA0A6);
+
+        View sep = new View(ctx);
+        sep.setBackgroundColor(0x14000000);
+        LinearLayout.LayoutParams sepLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(ctx, 1) / 2));
+        card.addView(sep, sepLp);
+
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(ctx, 16), 0, dp(ctx, 16));
+
+        LinearLayout rowText = new LinearLayout(ctx);
+        rowText.setOrientation(LinearLayout.VERTICAL);
+        TextView rowTitle = new TextView(ctx);
+        rowTitle.setText(isCurrent ? conn.label() + " · 当前" : conn.label());
+        rowTitle.setTextSize(16f);
+        rowTitle.setTextColor(textColor);
+        rowTitle.setSingleLine(true);
+        rowTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        rowText.addView(rowTitle, matchWrap());
+
+        TextView sub = new TextView(ctx);
+        sub.setText(providerSummary(conn));
+        sub.setTextSize(13f);
+        sub.setTextColor(subColor);
+        LinearLayout.LayoutParams subLp = matchWrap();
+        subLp.topMargin = dp(ctx, 3);
+        rowText.addView(sub, subLp);
+        row.addView(rowText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        View chevron = new BackArrow(ctx, subColor);
+        chevron.setRotation(180f);
+        row.addView(chevron, new LinearLayout.LayoutParams(dp(ctx, 16), dp(ctx, 16)));
+        row.setOnClickListener(v -> askWebDavConfig(ctx, conn, () -> {
+            refreshProviderEntries(ctx, true);
+            dialog.dismiss();
+            openProviderPage(ctx, Cfg.load(ctx));
+        }));
+        card.addView(row, matchWrap());
+    }
+
+    /** 二级页最后一行：新增连接（独立账本，保存后可在首页下拉里切换）。 */
+    private static void addNewConnRow(final Context ctx, LinearLayout card, final Dialog dialog) {
+        final int textColor = themeColor(ctx, android.R.attr.textColorPrimary, 0xFF111111);
+        final int subColor = themeColor(ctx, android.R.attr.textColorSecondary, 0xFF9AA0A6);
+
+        View sep = new View(ctx);
+        sep.setBackgroundColor(0x14000000);
+        LinearLayout.LayoutParams sepLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(ctx, 1) / 2));
+        card.addView(sep, sepLp);
+
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(ctx, 16), 0, dp(ctx, 16));
+
+        LinearLayout rowText = new LinearLayout(ctx);
+        rowText.setOrientation(LinearLayout.VERTICAL);
+        TextView rowTitle = new TextView(ctx);
+        rowTitle.setText("添加 WebDAV 连接");
+        rowTitle.setTextSize(16f);
+        rowTitle.setTextColor(textColor);
+        rowText.addView(rowTitle, matchWrap());
+
+        TextView sub = new TextView(ctx);
+        sub.setText("新建一条连接，账本与其它连接互相独立");
+        sub.setTextSize(13f);
+        sub.setTextColor(subColor);
+        LinearLayout.LayoutParams subLp = matchWrap();
+        subLp.topMargin = dp(ctx, 3);
+        rowText.addView(sub, subLp);
+        row.addView(rowText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView plus = new TextView(ctx);
+        plus.setText("+");
+        plus.setTextSize(20f);
+        plus.setTextColor(subColor);
+        row.addView(plus);
+
+        row.setOnClickListener(v -> {
+            Prefs.Conn nc = new Prefs.Conn();
+            nc.id = Prefs.newConnId(ctx);
+            nc.name = "";
+            nc.root = "/GalleryDav";
+            askWebDavConfig(ctx, nc, () -> {
+                refreshProviderEntries(ctx, true);
+                dialog.dismiss();
+                openProviderPage(ctx, Cfg.load(ctx));
+            });
+        });
+        card.addView(row, matchWrap());
+    }
+
+    private static String providerSummary(Prefs.Conn conn) {
+        if (conn == null) {
             return "";
         }
-        String url = cfg.url == null ? "" : cfg.url.trim();
+        String url = conn.url == null ? "" : conn.url.trim();
         if (url.isEmpty()) {
             return "未配置，点击填写";
         }
-        String user = cfg.user == null ? "" : cfg.user.trim();
+        String user = conn.user == null ? "" : conn.user.trim();
         return user.isEmpty() ? url : url + " · " + user;
     }
 
-    /** WebDAV 配置：输入框沿用原来的圆角灰底样式，四个字段放在同一个弹窗里。 */
-    private static void askWebDavConfig(final Context ctx, final Cfg cfg, final Runnable onSaved) {
+    /** 单条连接配置：备注 + 地址 / 账号 / 密码 / 根目录 / 证书，多连接时可在此删除。 */
+    private static void askWebDavConfig(final Context ctx, final Prefs.Conn conn, final Runnable onSaved) {
         final Dialog dialog = new Dialog(ctx);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         int pad = dp(ctx, 20);
@@ -1859,23 +2051,40 @@ final class SettingsInjector {
         box.setBackground(bg);
 
         TextView title = new TextView(ctx);
-        title.setText("WebDAV 配置");
+        title.setText("WebDAV 连接");
         title.setTextSize(17f);
         title.setTextColor(0xFF111111);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         box.addView(title, matchWrap());
 
-        final EditText eUrl = configField(ctx, box, "服务器地址", "https://dav.example.com/dav", cfg.url, false, pad);
-        final EditText eUser = configField(ctx, box, "账号", "用户名", cfg.user, false, pad);
-        final EditText ePass = configField(ctx, box, "密码", "密码", cfg.pass, true, pad);
-        final EditText eRoot = configField(ctx, box, "远端根目录", "/GalleryDav", cfg.root, false, pad);
+        final EditText eName = configField(ctx, box, "备注", "例如：家里 NAS / 123云盘", conn.name, false, pad);
+        final EditText eUrl = configField(ctx, box, "服务器地址", "https://dav.example.com/dav", conn.url, false, pad);
+        final EditText eUser = configField(ctx, box, "账号", "用户名", conn.user, false, pad);
+        final EditText ePass = configField(ctx, box, "密码", "密码", conn.pass, true, pad);
+        final EditText eRoot = configField(ctx, box, "远端根目录", "/GalleryDav", conn.root, false, pad);
+
+        final android.widget.CheckBox eInsecure = new android.widget.CheckBox(ctx);
+        eInsecure.setText("忽略证书校验（自签证书 / 内网 NAS）");
+        eInsecure.setTextSize(13f);
+        eInsecure.setTextColor(0xFF374151);
+        eInsecure.setChecked(conn.insecure);
+        LinearLayout.LayoutParams insecureLp = matchWrap();
+        insecureLp.topMargin = dp(ctx, 14);
+        box.addView(eInsecure, insecureLp);
 
         LinearLayout buttons = new LinearLayout(ctx);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
-        buttons.setGravity(Gravity.END);
+        buttons.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         btnLp.topMargin = dp(ctx, 14);
+
+        // 多连接时才给删除入口；只剩一条时不显示，避免把唯一连接删掉
+        TextView del = new TextView(ctx);
+        del.setText("删除此连接");
+        del.setTextSize(14f);
+        del.setTextColor(0xFFC62828);
+        del.setPadding(dp(ctx, 2), dp(ctx, 8), dp(ctx, 8), dp(ctx, 8));
 
         TextView cancel = new TextView(ctx);
         cancel.setText("取消");
@@ -1889,41 +2098,202 @@ final class SettingsInjector {
         ok.setTypeface(Typeface.DEFAULT_BOLD);
         ok.setTextColor(0xFF0D47A1);
         ok.setPadding(dp(ctx, 14), dp(ctx, 8), dp(ctx, 4), dp(ctx, 8));
+
+        // 已存在的连接才给删除入口（列表里只剩一条时也照样能删，删完会补一条空的默认连接）；
+        // 新建的空表单还没有落库，不显示删除，免得删了不存在的东西
+        boolean exists = false;
+        for (Prefs.Conn x : Prefs.connections(ctx)) {
+            if (x.id.equals(conn.id)) {
+                exists = true;
+                break;
+            }
+        }
+        if (exists) {
+            buttons.addView(del);
+        }
+        LinearLayout spacer = new LinearLayout(ctx);
+        buttons.addView(spacer, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         buttons.addView(cancel);
         buttons.addView(ok);
         box.addView(buttons, btnLp);
 
-        ScrollView scroll = new MaxScroll(ctx, (int) (ctx.getResources().getDisplayMetrics().heightPixels * 0.78f));
+        MaxScroll scroll = new MaxScroll(ctx, (int) (ctx.getResources().getDisplayMetrics().heightPixels * 0.78f));
         scroll.setClipToPadding(false);
         scroll.addView(box);
-        dialog.setContentView(scroll);
+
+        // 卡片默认在屏幕正中；输入法弹出时把底部让出来，卡片自动上抬，不遮住正在编辑的框
+        DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+        int maxWidth = Math.min(dm.widthPixels - dp(ctx, 48), dp(ctx, 420));
+        final FrameLayout holder = new FrameLayout(ctx);
+        holder.setBackgroundColor(0x00000000);
+        FrameLayout.LayoutParams sLp = new FrameLayout.LayoutParams(
+                maxWidth, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sLp.gravity = Gravity.CENTER;
+        holder.addView(scroll, sLp);
+        if (Build.VERSION.SDK_INT >= 30) {
+            holder.setOnApplyWindowInsetsListener((v, insets) -> {
+                int ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
+                int top = Math.max(dp(ctx, 16), insets.getInsets(WindowInsets.Type.statusBars()).top);
+                int bottom = Math.max(dp(ctx, 16), Math.max(ime,
+                        insets.getInsets(WindowInsets.Type.navigationBars()).bottom));
+                v.setPadding(0, top, 0, bottom);
+                // 让出键盘后可用高度变小，内容上限跟着收，超出就滚起来
+                int avail = dm.heightPixels - top - Math.max(dp(ctx, 16), ime);
+                scroll.setMaxH(Math.min((int) (dm.heightPixels * 0.78f), avail));
+                return insets;
+            });
+        }
+        dialog.setContentView(holder);
 
         Window window = dialog.getWindow();
         if (window != null) {
             window.setBackgroundDrawable(new ColorDrawable(0x00000000));
-            DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
-            int maxWidth = Math.min(dm.widthPixels - dp(ctx, 48), dp(ctx, 420));
+            // 用系统 dim 层做遮罩：它盖的是整个显示区域，状态栏也会一起暗下来
+            window.setDimAmount(0.4f);
             WindowManager.LayoutParams lp = window.getAttributes();
-            lp.width = maxWidth;
-            lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+            lp.width = WindowManager.LayoutParams.MATCH_PARENT;
+            lp.height = WindowManager.LayoutParams.MATCH_PARENT;
             lp.gravity = Gravity.CENTER;
             window.setAttributes(lp);
-            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            // 窗口本身不随输入法缩放（否则部分 ROM 会直接不弹键盘），上下避让由 ime insets 的 padding 完成
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
         }
 
         cancel.setOnClickListener(v -> dialog.dismiss());
+        del.setOnClickListener(v -> askDeleteConn(ctx, conn, dialog, onSaved));
         ok.setOnClickListener(v -> {
-            cfg.url = eUrl.getText().toString().trim();
-            cfg.user = eUser.getText().toString().trim();
-            cfg.pass = ePass.getText().toString().trim();
+            conn.name = eName.getText().toString().trim();
+            conn.url = eUrl.getText().toString().trim();
+            conn.user = eUser.getText().toString().trim();
+            conn.pass = ePass.getText().toString().trim();
             String root = eRoot.getText().toString().trim();
-            cfg.root = root.isEmpty() ? "/GalleryDav" : root;
-            cfg.save(ctx);
+            conn.root = root.isEmpty() ? "/GalleryDav" : root;
+            conn.insecure = eInsecure.isChecked();
+            Prefs.saveConn(ctx, conn);
             dialog.dismiss();
             if (onSaved != null) {
                 onSaved.run();
             }
-            toast(ctx, "WebDAV 配置已保存");
+            toast(ctx, "已保存「" + conn.label() + "」");
+        });
+        dialog.setOnDismissListener(d -> clearSelection(ctx));
+        dialog.show();
+    }
+
+    /**
+     * 删除连接的确认框：说清楚删的是哪条、列表会怎样，并让用户决定
+     * 要不要把这条连接的账本数据库一起清掉。
+     */
+    private static void askDeleteConn(final Context ctx, final Prefs.Conn conn,
+                                      final Dialog parent, final Runnable onSaved) {
+        final Dialog dialog = new Dialog(ctx);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        int pad = dp(ctx, 20);
+
+        LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(pad, pad, pad, dp(ctx, 12));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xFFFFFFFF);
+        bg.setCornerRadius(dp(ctx, 16));
+        box.setBackground(bg);
+
+        TextView title = new TextView(ctx);
+        title.setText("删除连接");
+        title.setTextSize(17f);
+        title.setTextColor(0xFF111111);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(title, matchWrap());
+
+        TextView body = new TextView(ctx);
+        body.setText("将从「云提供商」列表里移除「" + conn.label() + "」。\n"
+                + "账本数据库默认保留：以后重建同一条连接，已经传过的照片不会重传。");
+        body.setTextSize(13f);
+        body.setTextColor(0xFF6B7280);
+        body.setLineSpacing(0f, 1.25f);
+        LinearLayout.LayoutParams bodyLp = matchWrap();
+        bodyLp.topMargin = dp(ctx, 10);
+        box.addView(body, bodyLp);
+
+        final android.widget.CheckBox wipe = new android.widget.CheckBox(ctx);
+        wipe.setText("同时删除这条连接的账本数据库（已传记录会清空）");
+        wipe.setTextSize(13f);
+        wipe.setTextColor(0xFF374151);
+        wipe.setChecked(false);
+        LinearLayout.LayoutParams wipeLp = matchWrap();
+        wipeLp.topMargin = dp(ctx, 14);
+        box.addView(wipe, wipeLp);
+
+        LinearLayout buttons = new LinearLayout(ctx);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        buttons.setGravity(Gravity.END);
+        LinearLayout.LayoutParams btnLp = matchWrap();
+        btnLp.topMargin = dp(ctx, 14);
+
+        TextView cancel = new TextView(ctx);
+        cancel.setText("取消");
+        cancel.setTextSize(15f);
+        cancel.setTextColor(0xFF6B7280);
+        cancel.setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 12), dp(ctx, 8));
+
+        TextView ok = new TextView(ctx);
+        ok.setText("删除");
+        ok.setTextSize(15f);
+        ok.setTypeface(Typeface.DEFAULT_BOLD);
+        ok.setTextColor(0xFFC62828);
+        ok.setPadding(dp(ctx, 14), dp(ctx, 8), dp(ctx, 4), dp(ctx, 8));
+
+        buttons.addView(cancel);
+        buttons.addView(ok);
+        box.addView(buttons, btnLp);
+
+        // 窗口给足高度、卡片自己垂直居中：窗口按 WRAP 算时底部按钮会落到窗口外，点不动
+        FrameLayout holder = new FrameLayout(ctx);
+        FrameLayout.LayoutParams hLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hLp.gravity = Gravity.CENTER;
+        holder.addView(box, hLp);
+        dialog.setContentView(holder);
+
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(0x00000000));
+            // 和配置对话框一致：系统 dim 层压暗，状态栏也一起变暗
+            window.setDimAmount(0.4f);
+            DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+            int maxWidth = Math.min(dm.widthPixels - dp(ctx, 48), dp(ctx, 400));
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.width = maxWidth;
+            lp.height = (int) (dm.heightPixels * 0.92f);
+            lp.gravity = Gravity.CENTER;
+            window.setAttributes(lp);
+        }
+
+        cancel.setOnClickListener(v -> dialog.dismiss());
+        ok.setOnClickListener(v -> {
+            final boolean wipeDb = wipe.isChecked();
+            final boolean wasCurrent = conn.id.equals(Prefs.currentId(ctx));
+            final int left = Prefs.connections(ctx).size();
+            Prefs.deleteConn(ctx, conn.id);
+            if (wasCurrent) {
+                SyncDaemon.switchConnection();
+            }
+            if (wipeDb) {
+                // 给正在跑的那一轮一点时间收手，再删库文件
+                new Handler(Looper.getMainLooper()).postDelayed(
+                        () -> com.muort.gallerydav.sync.Ledger.deleteDb(ctx, conn.id), 1200L);
+            }
+            dialog.dismiss();
+            parent.dismiss();
+            String tail = wipeDb ? "，账本已清空" : "，账本已保留";
+            if (left <= 1) {
+                tail += "；已新建一条空的 WebDAV 连接";
+            }
+            toast(ctx, "已删除「" + conn.label() + "」" + tail);
+            if (onSaved != null) {
+                onSaved.run();
+            }
         });
         dialog.setOnDismissListener(d -> clearSelection(ctx));
         dialog.show();
@@ -1931,11 +2301,18 @@ final class SettingsInjector {
 
     /** 高度封顶的 ScrollView：内容再多也不会把窗口顶出屏幕，底部按钮始终能滚到。 */
     static final class MaxScroll extends ScrollView {
-        private final int maxH;
+        private int maxH;
 
         MaxScroll(Context c, int maxH) {
             super(c);
             this.maxH = maxH;
+        }
+
+        void setMaxH(int h) {
+            if (h > 0 && h != maxH) {
+                maxH = h;
+                requestLayout();
+            }
         }
 
         @Override
@@ -1955,7 +2332,7 @@ final class SettingsInjector {
         labelView.setTextSize(12f);
         labelView.setTextColor(0xFF6B7280);
         LinearLayout.LayoutParams labelLp = matchWrap();
-        labelLp.topMargin = dp(ctx, 12);
+        labelLp.topMargin = dp(ctx, 10);
         box.addView(labelView, labelLp);
 
         EditText et = new EditText(ctx);
@@ -1963,24 +2340,118 @@ final class SettingsInjector {
         et.setHint(hint);
         et.setTextColor(0xFF111111);
         et.setHintTextColor(0xFF9AA0A6);
-        et.setTextSize(15f);
+        et.setTextSize(14f);
+        et.setGravity(Gravity.CENTER_VERTICAL);
         if (value != null) {
             et.setText(value);
             et.setSelection(value.length());
-        }
-        if (password) {
-            et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         }
         GradientDrawable editBg = new GradientDrawable();
         editBg.setColor(0xFFF3F4F6);
         editBg.setCornerRadius(dp(ctx, 10));
         editBg.setStroke(dp(ctx, 1), 0xFFD8DCE3);
         et.setBackground(editBg);
-        et.setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10));
-        LinearLayout.LayoutParams etLp = matchWrap();
+
+        final EyeDrawable eye = password ? new EyeDrawable(dp(ctx, 22), 0xFF6B7280) : null;
+        if (password) {
+            et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            et.setCompoundDrawablePadding(dp(ctx, 8));
+            et.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, eye, null);
+            et.setPadding(dp(ctx, 12), 0, dp(ctx, 8), 0);
+            et.setOnTouchListener((v, ev) -> {
+                if (ev.getAction() == MotionEvent.ACTION_UP
+                        && ev.getX() >= v.getWidth() - dp(ctx, 40)) {
+                    boolean show = !eye.isOpen();
+                    eye.setOpen(show);
+                    et.setTypeface(Typeface.DEFAULT);
+                    et.setInputType(InputType.TYPE_CLASS_TEXT
+                            | (show ? InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                            : InputType.TYPE_TEXT_VARIATION_PASSWORD));
+                    et.setSelection(et.getText().length());
+                    v.performClick();
+                    return true;
+                }
+                return false;
+            });
+        } else {
+            et.setPadding(dp(ctx, 12), 0, dp(ctx, 12), 0);
+        }
+        LinearLayout.LayoutParams etLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, 44));
         etLp.topMargin = dp(ctx, 6);
         box.addView(et, etLp);
         return et;
+    }
+
+    /** 密码框右侧的眼睛：睁眼表示当前显示明文，加一斜线表示已隐藏。 */
+    static final class EyeDrawable extends Drawable {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final int size;
+        private volatile boolean open = false;
+
+        EyeDrawable(int size, int color) {
+            this.size = size;
+            p.setColor(color);
+            p.setStrokeWidth(size / 13f);
+        }
+
+        boolean isOpen() {
+            return open;
+        }
+
+        void setOpen(boolean v) {
+            open = v;
+            invalidateSelf();
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            android.graphics.Rect b = getBounds();
+            float cx = b.centerX();
+            float cy = b.centerY();
+            float rx = size * 0.42f;
+            float ry = size * 0.30f;
+            path.reset();
+            path.moveTo(cx - rx, cy);
+            path.quadTo(cx, cy - ry * 1.55f, cx + rx, cy);
+            path.quadTo(cx, cy + ry * 1.55f, cx - rx, cy);
+            p.setStyle(Paint.Style.STROKE);
+            canvas.drawPath(path, p);
+            if (open) {
+                p.setStyle(Paint.Style.FILL);
+                canvas.drawCircle(cx, cy, size * 0.11f, p);
+            } else {
+                p.setStyle(Paint.Style.STROKE);
+                canvas.drawLine(cx - rx * 0.95f, cy + ry * 1.1f,
+                        cx + rx * 0.95f, cy - ry * 1.1f, p);
+            }
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            p.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(android.graphics.ColorFilter cf) {
+            p.setColorFilter(cf);
+        }
+
+        @Override
+        public int getOpacity() {
+            return android.graphics.PixelFormat.TRANSLUCENT;
+        }
+
+        @Override
+        public int getIntrinsicWidth() {
+            return size;
+        }
+
+        @Override
+        public int getIntrinsicHeight() {
+            return size;
+        }
     }
 
     private static int statusBarHeight(Context ctx) {
@@ -2152,7 +2623,7 @@ final class SettingsInjector {
             int maxWidth = Math.min(dm.widthPixels - margin * 2, dp(ctx, 400));
             WindowManager.LayoutParams lp = window.getAttributes();
             lp.width = maxWidth;
-            lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+            lp.height = (int) (dm.heightPixels * 0.92f);
             lp.gravity = Gravity.CENTER;
             window.setAttributes(lp);
             window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
@@ -2200,14 +2671,26 @@ final class SettingsInjector {
         boolean enabled = false;
         boolean syncMode = false;
         boolean download = false;
+        boolean insecure = false;
+        String id = "c1";
+        String name = "";
         String status = "";
+
+        /** 显示名：备注优先，没备注显示 WebDAV。 */
+        String label() {
+            return name != null && !name.trim().isEmpty() ? name.trim() : "WebDAV";
+        }
 
         static Cfg load(Context ctx) {
             Cfg c = new Cfg();
-            c.url = nz(Prefs.url(ctx));
-            c.user = nz(Prefs.user(ctx));
-            c.pass = nz(Prefs.pass(ctx));
-            c.root = nz(Prefs.root(ctx));
+            Prefs.Conn conn = Prefs.current(ctx);
+            c.id = conn.id;
+            c.name = nz(conn.name);
+            c.url = nz(conn.url);
+            c.user = nz(conn.user);
+            c.pass = nz(conn.pass);
+            c.root = Prefs.normalizeRoot(conn.root);
+            c.insecure = conn.insecure;
             c.wifi = Prefs.wifiOnly(ctx);
             c.charge = Prefs.chargeOnly(ctx);
             c.videos = Prefs.includeVideos(ctx);
@@ -2219,9 +2702,28 @@ final class SettingsInjector {
         }
 
         void save(Context ctx) {
-            Prefs.save(ctx, url, user, pass, root, wifi, charge, videos, enabled);
+            Prefs.Conn conn = new Prefs.Conn();
+            conn.id = id;
+            conn.name = name;
+            conn.url = url;
+            conn.user = user;
+            conn.pass = pass;
+            conn.root = root;
+            conn.insecure = insecure;
+            Prefs.saveConn(ctx, conn);
+            Prefs.setInsecureTls(ctx, insecure);
+            sp(ctx).edit()
+                    .putBoolean(Prefs.K_WIFI_ONLY, wifi)
+                    .putBoolean(Prefs.K_CHARGE_ONLY, charge)
+                    .putBoolean(Prefs.K_VIDEOS, videos)
+                    .putBoolean(Prefs.K_ENABLED, enabled)
+                    .apply();
             Prefs.setSyncMode(ctx, syncMode);
             Prefs.setDownload(ctx, download);
+        }
+
+        private static android.content.SharedPreferences sp(Context ctx) {
+            return Prefs.sp(ctx);
         }
 
         private static String nz(String s) {

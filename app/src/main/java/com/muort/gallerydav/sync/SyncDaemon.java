@@ -54,6 +54,8 @@ public final class SyncDaemon {
     private static volatile boolean waitingCondition;
     /** 还剩几次下载重试（只在「列目录失败」时消耗）。 */
     private static volatile int downRetryLeft = DOWN_RETRY_MS.length;
+    /** 切换连接时请求中止当前轮：不让旧连接和新连接同时跑。 */
+    private static volatile boolean abortRequested;
     /** 本轮开始等网络的时刻（elapsedRealtime，0 表示没在等）。 */
     private static volatile long netWaitSince;
 
@@ -73,6 +75,38 @@ public final class SyncDaemon {
 
     public static boolean isRunning() {
         return running;
+    }
+
+    /**
+     * 切换连接后调用：先让正在跑的这一轮收手，再重新起一轮。
+     * 保证任何时刻只有一个连接在同步（running 是单标志 + 单线程队列）。
+     */
+    public static void switchConnection() {
+        abortRequested = true;
+        final Context c = ctx();
+        if (c == null || exec == null) {
+            return;
+        }
+        try {
+            exec.schedule(new Runnable() {
+                private int tries;
+
+                @Override
+                public void run() {
+                    if (running && tries++ < 30) {
+                        try {
+                            exec.schedule(this, 1000L, TimeUnit.MILLISECONDS);
+                        } catch (Throwable ignored) {
+                        }
+                        return;
+                    }
+                    abortRequested = false;
+                    runOnce(c, false);
+                }
+            }, 1000L, TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            Diag.log(c, "switch-err", String.valueOf(t));
+        }
     }
 
     /** 惰性解析可用 Context：优先 Application，拿不到就退回 base Context（ContextImpl 同样可用）。 */
@@ -339,6 +373,8 @@ public final class SyncDaemon {
                 }
                 return;
             }
+            // 新一轮开始前先清中止标志，必须在锁内、running 置位之前
+            abortRequested = false;
             running = true;
         }
         // 网络没就绪就不开跑：否则上传可能因为没有待传项而「看起来成功」，
@@ -385,17 +421,25 @@ public final class SyncDaemon {
 
                 @Override
                 public boolean isCancelled() {
-                    return false;
+                    return abortRequested;
                 }
             });
             progress = "";
+            // 切换连接时这一轮被中止：不写旧连接的结果，避免设置页显示错乱
+            if (abortRequested) {
+                Prefs.recordUpload(c, "已切换连接，本轮已中止");
+                if (toast) {
+                    toast(c, "已切换连接，本轮已中止");
+                }
+                return;
+            }
             String message = r.message;
             // 上传 / 下载分开记账（设置页两行分开显示）
             Prefs.recordUpload(c, r.message);
             // 1.6.0：云端新增 → 本地（只在开关打开时跑，失败不影响上传结果）
             if (Prefs.download(c)) {
                 try {
-                    Ledger ledger = new Ledger(c);
+                    Ledger ledger = new Ledger(c, Prefs.ledgerName(Prefs.currentId(c)));
                     SyncDown.Result d = SyncDown.run(c, new SyncEngine.Callback() {
                         @Override
                         public void onProgress(int done, int total, String current) {
@@ -406,7 +450,7 @@ public final class SyncDaemon {
 
                         @Override
                         public boolean isCancelled() {
-                            return false;
+                            return abortRequested;
                         }
                     }, ledger);
                     progress = "";

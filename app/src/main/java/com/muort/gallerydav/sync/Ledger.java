@@ -35,7 +35,12 @@ public final class Ledger extends SQLiteOpenHelper {
     };
 
     public Ledger(Context c) {
-        super(appCtx(c), DB, null, VERSION);
+        this(c, DB);
+    }
+
+    /** 每个连接一个账本库：调用方传 {@link com.muort.gallerydav.Prefs#ledgerName(String)}。 */
+    public Ledger(Context c, String dbName) {
+        super(appCtx(c), dbName == null || dbName.isEmpty() ? DB : dbName, null, VERSION);
     }
 
     /** attach 阶段 getApplicationContext() 可能为 null，退回 base Context。 */
@@ -48,6 +53,19 @@ public final class Ledger extends SQLiteOpenHelper {
         } catch (Throwable ignored) {
         }
         return c;
+    }
+
+    /** 删除某条连接的账本库（含 -journal / -wal / -shm）。删连接时用户可选。 */
+    public static void deleteDb(Context c, String connId) {
+        try {
+            Context app = appCtx(c);
+            if (app == null) {
+                return;
+            }
+            String name = com.muort.gallerydav.Prefs.ledgerName(connId);
+            SQLiteDatabase.deleteDatabase(app.getDatabasePath(name));
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override

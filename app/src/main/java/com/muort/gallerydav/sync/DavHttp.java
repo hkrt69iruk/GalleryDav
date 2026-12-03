@@ -38,6 +38,91 @@ final class DavHttp {
     private static final int READ_TIMEOUT = 180000;
     private static final int SNIPPET_MAX = 512;
 
+    /** 用户勾了「忽略证书校验」时才放开：自签证书的 NAS / 内网 WebDAV 用。 */
+    private static volatile boolean insecureTls = false;
+    private static volatile javax.net.ssl.SSLSocketFactory insecureFactoryc;
+
+    static void setInsecureTls(boolean on) {
+        insecureTls = on;
+    }
+
+    static boolean isInsecureTls() {
+        return insecureTls;
+    }
+
+    /** 全信任的 SSLSocketFactory（只在 insecureTls 为真时使用）。 */
+    private static javax.net.ssl.SSLSocketFactory insecureFactory() {
+        javax.net.ssl.SSLSocketFactory f = insecureFactoryc;
+        if (f != null) {
+            return f;
+        }
+        synchronized (DavHttp.class) {
+            if (insecureFactoryc == null) {
+                try {
+                    javax.net.ssl.TrustManager[] tm = new javax.net.ssl.TrustManager[]{
+                            new javax.net.ssl.X509TrustManager() {
+                                @Override
+                                public void checkClientTrusted(java.security.cert.X509Certificate[] chain,
+                                                               String authType) {
+                                }
+
+                                @Override
+                                public void checkServerTrusted(java.security.cert.X509Certificate[] chain,
+                                                               String authType) {
+                                }
+
+                                @Override
+                                public java.security.cert.X509Certificate[] getAcceptedIssuers() {
+                                    return new java.security.cert.X509Certificate[0];
+                                }
+                            }
+                    };
+                    javax.net.ssl.SSLContext sc = javax.net.ssl.SSLContext.getInstance("TLS");
+                    sc.init(null, tm, new java.security.SecureRandom());
+                    insecureFactoryc = sc.getSocketFactory();
+                } catch (Throwable t) {
+                    insecureFactoryc = (javax.net.ssl.SSLSocketFactory)
+                            javax.net.ssl.SSLSocketFactory.getDefault();
+                }
+            }
+            f = insecureFactoryc;
+        }
+        return f;
+    }
+
+    /** Retry-After 头：秒数或 HTTP 日期；没有返回 -1。 */
+    static long retryAfterMs(Map<String, String> headers) {
+        String v = header(headers, "Retry-After");
+        if (v == null || v.trim().isEmpty()) {
+            return -1;
+        }
+        String s = v.trim();
+        try {
+            long sec = Long.parseLong(s);
+            if (sec >= 0) {
+                return Math.min(sec * 1000L, 60000L);
+            }
+        } catch (NumberFormatException ignored) {
+        }
+        try {
+            java.text.SimpleDateFormat f = new java.text.SimpleDateFormat(
+                    "EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US);
+            f.setTimeZone(java.util.TimeZone.getTimeZone("GMT"));
+            java.util.Date d = f.parse(s);
+            if (d != null) {
+                long ms = d.getTime() - System.currentTimeMillis();
+                return Math.max(0, Math.min(ms, 60000L));
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    /** 可以安全重试的状态：限流 / 网关抖动。 */
+    static boolean isRetryable(int code) {
+        return code == 429 || code == 502 || code == 503 || code == 504;
+    }
+
     static final class Resp {
         final int code;
         final String reason;
@@ -99,14 +184,37 @@ final class DavHttp {
     static Resp request(String method, String urlStr, Map<String, String> extraHeaders,
                         String authHeader, InputStream body, long bodyLen, String contentType)
             throws IOException {
-        return request(method, urlStr, extraHeaders, authHeader, body, bodyLen, contentType, 0);
+        return request(method, urlStr, extraHeaders, authHeader, body, bodyLen, contentType, 0,
+                READ_TIMEOUT);
     }
 
     /** maxBody > 0 时把响应正文完整读出来（上限 maxBody 字节），用于 PROPFIND 的 multistatus。 */
     static Resp request(String method, String urlStr, Map<String, String> extraHeaders,
                         String authHeader, InputStream body, long bodyLen, String contentType,
                         int maxBody) throws IOException {
-        try (Conn c = open(method, urlStr, extraHeaders, authHeader, body, bodyLen, contentType)) {
+        return request(method, urlStr, extraHeaders, authHeader, body, bodyLen, contentType,
+                maxBody, READ_TIMEOUT);
+    }
+
+    /** 大文件上传时按体积放宽读超时，避免长传输在中途被判超时。 */
+    static int readTimeoutFor(long size) {
+        if (size <= 16L * 1024 * 1024) {
+            return READ_TIMEOUT;
+        }
+        if (size <= 64L * 1024 * 1024) {
+            return 300000;
+        }
+        if (size <= 256L * 1024 * 1024) {
+            return 600000;
+        }
+        return 900000;
+    }
+
+    static Resp request(String method, String urlStr, Map<String, String> extraHeaders,
+                        String authHeader, InputStream body, long bodyLen, String contentType,
+                        int maxBody, int readTimeoutMs) throws IOException {
+        try (Conn c = open(method, urlStr, extraHeaders, authHeader, body, bodyLen, contentType,
+                readTimeoutMs)) {
             String snippet = "";
             String fullBody = null;
             String te = header(c.headers, "Transfer-Encoding");
@@ -250,6 +358,14 @@ final class DavHttp {
     private static Conn open(String method, String urlStr, Map<String, String> extraHeaders,
                              String authHeader, InputStream body, long bodyLen, String contentType)
             throws IOException {
+        return open(method, urlStr, extraHeaders, authHeader, body, bodyLen, contentType,
+                READ_TIMEOUT);
+    }
+
+    private static Conn open(String method, String urlStr, Map<String, String> extraHeaders,
+                             String authHeader, InputStream body, long bodyLen, String contentType,
+                             int readTimeoutMs)
+            throws IOException {
 
         URL url = new URL(urlStr);
         boolean tls = "https".equalsIgnoreCase(url.getProtocol());
@@ -265,14 +381,26 @@ final class DavHttp {
         boolean ok = false;
         try {
             socket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT);
-            socket.setSoTimeout(READ_TIMEOUT);
+            socket.setSoTimeout(readTimeoutMs > 0 ? readTimeoutMs : READ_TIMEOUT);
+            try {
+                // 长时间上传时让内核帮我们探测死连接
+                socket.setKeepAlive(true);
+            } catch (Throwable ignored) {
+            }
 
             Socket io;
             if (tls) {
-                SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
+                boolean insecure = insecureTls;
+                SSLSocketFactory factory = insecure
+                        ? insecureFactory() : (SSLSocketFactory) SSLSocketFactory.getDefault();
                 ssl = (SSLSocket) factory.createSocket(socket, host, port, true);
                 SSLParameters params = ssl.getSSLParameters();
-                params.setEndpointIdentificationAlgorithm("HTTPS");
+                if (insecure) {
+                    // 自签证书通常连主机名也对不上，两个校验都要关
+                    params.setEndpointIdentificationAlgorithm(null);
+                } else {
+                    params.setEndpointIdentificationAlgorithm("HTTPS");
+                }
                 try {
                     params.setServerNames(java.util.Collections.singletonList(new SNIHostName(host)));
                 } catch (Throwable ignored) {

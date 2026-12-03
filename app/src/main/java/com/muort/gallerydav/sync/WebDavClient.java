@@ -31,23 +31,61 @@ import java.util.TimeZone;
  * 底层用 {@link DavHttp}（自建 Socket 客户端），因为 Android 的
  * HttpURLConnection 不允许 PROPFIND / MKCOL / MOVE 这类非标准方法。
  *
- * 认证：Basic。
+ * 认证：Basic，服务器要求时自动切 Digest（NAS / SabreDAV 常见）。
+ * 重试：429 / 502 / 503 / 504 按 Retry-After 退避，最多 3 次；
+ * PUT 用可重开的 Body，因此重试（含 Digest 换 nonce）都不需要重读整份文件。
  */
 public final class WebDavClient {
 
+    private static final int RETRY_MAX = 3;
+    private static final int RETRY_CAP_MS = 30000;
+
     private final String baseUrl;      // 不带末尾斜杠
-    private final String authHeader;
-    private final Set<String> ensuredDirs = new HashSet<>();
+    private final String user;
+    private final String pass;
+    private final boolean insecure;
+    private final android.content.Context cacheCtx;
+    private final Set<String> ensuredDirs = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /** 认证状态：null 表示尚未探测，首次请求前会发一次 OPTIONS 判断 Basic / Digest。 */
+    private volatile Auth auth;
+
+    /** 可重开的请求体（PUT 用），失败重试时重新打开一次流。 */
+    public interface Body {
+        InputStream open() throws IOException;
+
+        long length();
+
+        String mime();
+    }
 
     public WebDavClient(String url, String user, String pass) {
+        this(null, url, user, pass, DavHttp.isInsecureTls());
+    }
+
+    public WebDavClient(String url, String user, String pass, boolean insecure) {
+        this(null, url, user, pass, insecure);
+    }
+
+    /** cacheCtx 非空时，已创建的远端目录会持久化到相册私有配置，重启后不再重复 MKCOL。 */
+    public WebDavClient(android.content.Context cacheCtx, String url, String user, String pass,
+                        boolean insecure) {
         String u = url == null ? "" : url.trim();
         while (u.endsWith("/")) {
             u = u.substring(0, u.length() - 1);
         }
         this.baseUrl = u;
-        String token = (user == null ? "" : user) + ":" + (pass == null ? "" : pass);
-        this.authHeader = "Basic " + Base64.encodeToString(
-                token.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+        this.user = user == null ? "" : user;
+        this.pass = pass == null ? "" : pass;
+        this.insecure = insecure;
+        this.cacheCtx = cacheCtx;
+        DavHttp.setInsecureTls(insecure);
+        if (cacheCtx != null) {
+            try {
+                ensuredDirs.addAll(com.muort.gallerydav.Prefs.dirCache(cacheCtx));
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     public String baseUrl() {
@@ -75,36 +113,332 @@ public final class WebDavClient {
         return sb.length() == 0 ? "/" : sb.toString();
     }
 
-    /** 逐级创建远端目录（已创建过的会跳过）。 */
+    // ======================= 认证（Basic / Digest） =======================
+
+    private static final class Auth {
+        final String basic;
+        final Digest digest;
+
+        Auth(String basic, Digest digest) {
+            this.basic = basic;
+            this.digest = digest;
+        }
+
+        String header(String method, String uri) {
+            return digest != null ? digest.header(method, uri) : basic;
+        }
+    }
+
+    /** RFC 7616 Digest 认证（qop=auth，MD5 / MD5-sess）。 */
+    private static final class Digest {
+        final String user;
+        final String pass;
+        final String realm;
+        final String nonce;
+        final String opaque;
+        final String algorithm;
+        final String qop;
+        private long nc;
+
+        Digest(String user, String pass, String realm, String nonce, String opaque,
+               String algorithm, String qop) {
+            this.user = user;
+            this.pass = pass;
+            this.realm = realm;
+            this.nonce = nonce;
+            this.opaque = opaque;
+            this.algorithm = algorithm == null || algorithm.isEmpty() ? "MD5" : algorithm;
+            this.qop = qop == null ? "" : qop;
+        }
+
+        static Digest parse(String challenge, String user, String pass) {
+            Map<String, String> kv = new HashMap<>();
+            int i = challenge.indexOf(' ');
+            String rest = i >= 0 ? challenge.substring(i + 1) : "";
+            for (String part : splitParams(rest)) {
+                int eq = part.indexOf('=');
+                if (eq <= 0) {
+                    continue;
+                }
+                String k = part.substring(0, eq).trim().toLowerCase(Locale.US);
+                String v = part.substring(eq + 1).trim();
+                if (v.length() >= 2 && v.startsWith("\"") && v.endsWith("\"")) {
+                    v = v.substring(1, v.length() - 1);
+                }
+                kv.put(k, v);
+            }
+            String qopRaw = kv.get("qop");
+            String qop = "";
+            if (qopRaw != null) {
+                // 可能是 "auth,auth-int"，只取 auth
+                for (String q : qopRaw.split(",")) {
+                    if ("auth".equalsIgnoreCase(q.trim())) {
+                        qop = "auth";
+                        break;
+                    }
+                }
+            }
+            return new Digest(user, pass,
+                    kv.get("realm") == null ? "" : kv.get("realm"),
+                    kv.get("nonce") == null ? "" : kv.get("nonce"),
+                    kv.get("opaque"),
+                    kv.get("algorithm"),
+                    qop);
+        }
+
+        private static java.util.List<String> splitParams(String s) {
+            java.util.List<String> out = new java.util.ArrayList<>();
+            StringBuilder cur = new StringBuilder();
+            boolean quoted = false;
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c == '"') {
+                    quoted = !quoted;
+                }
+                if (c == ',' && !quoted) {
+                    out.add(cur.toString());
+                    cur.setLength(0);
+                } else {
+                    cur.append(c);
+                }
+            }
+            if (cur.length() > 0) {
+                out.add(cur.toString());
+            }
+            return out;
+        }
+
+        synchronized String header(String method, String uri) {
+            nc++;
+            String ncHex = String.format(Locale.US, "%08x", nc);
+            String cnonce = cnonce();
+            String ha1 = md5(user + ":" + realm + ":" + pass);
+            if (algorithm != null && algorithm.toUpperCase(Locale.US).contains("MD5-SESS")) {
+                ha1 = md5(ha1 + ":" + nonce + ":" + cnonce);
+            }
+            String ha2 = md5(method + ":" + uri);
+            String response = "auth".equals(qop)
+                    ? md5(ha1 + ":" + nonce + ":" + ncHex + ":" + cnonce + ":auth:" + ha2)
+                    : md5(ha1 + ":" + nonce + ":" + ha2);
+
+            StringBuilder sb = new StringBuilder(160);
+            sb.append("Digest username=\"").append(user).append("\"")
+                    .append(", realm=\"").append(realm).append("\"")
+                    .append(", nonce=\"").append(nonce).append("\"")
+                    .append(", uri=\"").append(uri).append("\"")
+                    .append(", response=\"").append(response).append("\"");
+            if (algorithm != null && !algorithm.isEmpty()) {
+                sb.append(", algorithm=").append(algorithm);
+            }
+            if ("auth".equals(qop)) {
+                sb.append(", qop=auth, nc=").append(ncHex)
+                        .append(", cnonce=\"").append(cnonce).append("\"");
+            }
+            if (opaque != null && !opaque.isEmpty()) {
+                sb.append(", opaque=\"").append(opaque).append("\"");
+            }
+            return sb.toString();
+        }
+
+        private static String cnonce() {
+            byte[] b = new byte[8];
+            new java.util.Random().nextBytes(b);
+            StringBuilder sb = new StringBuilder(16);
+            for (byte x : b) {
+                sb.append(String.format(Locale.US, "%02x", x));
+            }
+            return sb.toString();
+        }
+
+        private static String md5(String s) {
+            try {
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
+                byte[] d = md.digest(s.getBytes(StandardCharsets.UTF_8));
+                StringBuilder sb = new StringBuilder(32);
+                for (byte b : d) {
+                    sb.append(String.format(Locale.US, "%02x", b));
+                }
+                return sb.toString();
+            } catch (Throwable t) {
+                return "";
+            }
+        }
+    }
+
+    private Auth basicAuth() {
+        String token = user + ":" + pass;
+        return new Auth("Basic " + Base64.encodeToString(
+                token.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP), null);
+    }
+
+    /** 首次请求前探一次：服务器要求 Digest 就换成 Digest，否则用 Basic。 */
+    private void ensureAuth() {
+        if (auth != null) {
+            return;
+        }
+        synchronized (this) {
+            if (auth != null) {
+                return;
+            }
+            String probeUrl = baseUrl.isEmpty() ? url("/") : baseUrl;
+            DavHttp.Resp r;
+            try {
+                r = DavHttp.request("OPTIONS", probeUrl, null, null, null, 0, null, 0, 15000);
+            } catch (IOException io) {
+                // 网络层问题不在这里下结论，交给真实请求去报
+                auth = basicAuth();
+                return;
+            }
+            if (r.code == 401) {
+                String ch = r.header("WWW-Authenticate");
+                if (ch != null && ch.toLowerCase(Locale.US).contains("digest")) {
+                    auth = new Auth(null, Digest.parse(ch, user, pass));
+                    return;
+                }
+            }
+            auth = basicAuth();
+        }
+    }
+
+    /**
+     * 所有请求的统一入口：自动补认证头、429/503 退避重试、Digest nonce 过期重试。
+     * body 可重开，所以重试不需要重新读文件。
+     */
+    private DavHttp.Resp send(String method, String pathOrUrl, Map<String, String> headers,
+                              Body body, int maxBody) throws IOException {
+        String target = pathOrUrl.startsWith("http://") || pathOrUrl.startsWith("https://")
+                ? pathOrUrl : url(pathOrUrl);
+        ensureAuth();
+        IOException lastIo = null;
+        for (int attempt = 0; attempt < RETRY_MAX; attempt++) {
+            InputStream in = null;
+            try {
+                in = body == null ? null : body.open();
+                Auth a = auth;
+                String authHeader = a == null ? null : a.header(method, target);
+                DavHttp.Resp r = DavHttp.request(method, target, headers, authHeader, in,
+                        body == null ? 0 : body.length(),
+                        body == null ? null : body.mime(),
+                        maxBody,
+                        DavHttp.readTimeoutFor(body == null ? 0 : body.length()));
+
+                if (r.code == 401 && a != null && a.digest != null) {
+                    String ch = r.header("WWW-Authenticate");
+                    if (ch != null && ch.toLowerCase(Locale.US).contains("digest")) {
+                        // nonce 过期 / stale，重解析后重发
+                        auth = new Auth(null, Digest.parse(ch, user, pass));
+                        continue;
+                    }
+                }
+                if (DavHttp.isRetryable(r.code) && attempt + 1 < RETRY_MAX) {
+                    long wait = DavHttp.retryAfterMs(r.headers);
+                    if (wait < 0) {
+                        wait = attempt == 0 ? 2000 : 5000;
+                    }
+                    sleep(Math.min(wait, RETRY_CAP_MS));
+                    continue;
+                }
+                return r;
+            } catch (IOException io) {
+                lastIo = io;
+                if (attempt + 1 >= RETRY_MAX) {
+                    throw io;
+                }
+                sleep(attempt == 0 ? 2000 : 5000);
+            } finally {
+                if (in != null) {
+                    try {
+                        in.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+        throw lastIo != null ? lastIo : new IOException("请求失败");
+    }
+
+    private static void sleep(long ms) {
+        try {
+            Thread.sleep(Math.max(0, Math.min(ms, RETRY_CAP_MS)));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** 逐级创建远端目录（已创建过的会跳过，且会记住上次的成功结果）。 */
     public boolean ensureDirs(String remoteDirPath) throws IOException {
         if (ensuredDirs.contains(remoteDirPath)) {
             return true;
         }
-        StringBuilder acc = new StringBuilder();
-        for (String seg : remoteDirPath.split("/")) {
-            if (seg.isEmpty()) {
-                continue;
+        java.util.List<String> added = new ArrayList<>();
+        try {
+            StringBuilder acc = new StringBuilder();
+            for (String seg : remoteDirPath.split("/")) {
+                if (seg.isEmpty()) {
+                    continue;
+                }
+                acc.append('/').append(seg);
+                String p = acc.toString();
+                if (ensuredDirs.contains(p)) {
+                    continue;
+                }
+                DavHttp.Resp r = send("MKCOL", p, null, null, 0);
+                // 201 新建 / 200 已存在 / 405 已存在（部分服务器）/ 301·302 已存在
+                if (r.code == 201 || r.code == 200 || r.code == 405
+                        || r.code == 301 || r.code == 302) {
+                    ensuredDirs.add(p);
+                    added.add(p);
+                } else {
+                    throw new IOException("创建目录失败：" + DavHttp.describe(r.code, r.reason)
+                            + " " + p + (r.snippet.isEmpty() ? "" : " · " + r.snippet));
+                }
             }
-            acc.append('/').append(seg);
-            String p = acc.toString();
-            if (ensuredDirs.contains(p)) {
-                continue;
-            }
-            DavHttp.Resp r = DavHttp.request("MKCOL", url(p), null, authHeader, null, 0, null);
-            // 201 新建 / 200 已存在 / 405 已存在（部分服务器）/ 301·302 已存在
-            if (r.code == 201 || r.code == 200 || r.code == 405 || r.code == 301 || r.code == 302) {
-                ensuredDirs.add(p);
-            } else {
-                throw new IOException("创建目录失败：" + DavHttp.describe(r.code, r.reason)
-                        + " " + p + (r.snippet.isEmpty() ? "" : " · " + r.snippet));
+            return true;
+        } finally {
+            // 中途失败也把已经建好的目录记下来，下一轮不用重试一遍
+            if (!added.isEmpty() && cacheCtx != null) {
+                try {
+                    com.muort.gallerydav.Prefs.appendDirCache(cacheCtx, added);
+                } catch (Throwable ignored) {
+                }
             }
         }
-        return true;
     }
 
-    /** 上传一个文件。 */
+    /** 上传一个文件（流不可重开，供兼容调用；需要重试的路径请用 {@link Body} 版本）。 */
     public int put(String remotePath, InputStream in, long size, String mime) throws IOException {
-        DavHttp.Resp r = DavHttp.request("PUT", url(remotePath), null, authHeader, in, size, mime);
+        final InputStream once = in;
+        return put(remotePath, new Body() {
+            private boolean used;
+
+            @Override
+            public InputStream open() throws IOException {
+                if (used) {
+                    throw new IOException("请求体已消费，无法重试");
+                }
+                used = true;
+                return once;
+            }
+
+            @Override
+            public long length() {
+                return size;
+            }
+
+            @Override
+            public String mime() {
+                return mime;
+            }
+        });
+    }
+
+    /** 上传一个文件，body 可以在 429/503 或 Digest 换 nonce 后重新打开。 */
+    public int put(String remotePath, Body body) throws IOException {
+        DavHttp.Resp r = send("PUT", remotePath, null, body, 0);
+        // 404 / 409 多半是远端目录被删了（缓存里还记着"已建过"），补建一次再传
+        if ((r.code == 404 || r.code == 409) && ensureDirsAgain(parentOf(remotePath))) {
+            r = send("PUT", remotePath, null, body, 0);
+        }
         if (!DavHttp.isSuccess(r.code)) {
             throw new IOException("上传失败：" + DavHttp.describe(r.code, r.reason)
                     + (r.snippet.isEmpty() ? "" : " · " + r.snippet));
@@ -112,8 +446,39 @@ public final class WebDavClient {
         return r.code;
     }
 
+    /** 父目录（remotePath 以 / 开头）。 */
+    private static String parentOf(String remotePath) {
+        String p = remotePath == null ? "" : remotePath;
+        int i = p.lastIndexOf('/');
+        return i <= 0 ? "/" : p.substring(0, i);
+    }
+
+    /** 清掉这段目录的缓存并重建；建成功返回 true，否则 false（避免无意义的重试）。 */
+    private boolean ensureDirsAgain(String dir) {
+        StringBuilder acc = new StringBuilder();
+        boolean any = false;
+        for (String seg : dir.split("/")) {
+            if (seg.isEmpty()) {
+                continue;
+            }
+            acc.append('/').append(seg);
+            if (ensuredDirs.remove(acc.toString())) {
+                any = true;
+            }
+        }
+        if (!any) {
+            // 缓存里本来就没有，说明不是缓存问题，不重试
+            return false;
+        }
+        try {
+            return ensureDirs(dir);
+        } catch (IOException io) {
+            return false;
+        }
+    }
+
     public int delete(String remotePath) throws IOException {
-        DavHttp.Resp r = DavHttp.request("DELETE", url(remotePath), null, authHeader, null, 0, null);
+        DavHttp.Resp r = send("DELETE", remotePath, null, null, 0);
         if (!DavHttp.isSuccess(r.code) && r.code != 404) {
             throw new IOException("删除失败：" + DavHttp.describe(r.code, r.reason));
         }
@@ -125,7 +490,7 @@ public final class WebDavClient {
         Map<String, String> h = new HashMap<>();
         h.put("Destination", url(toRemotePath));
         h.put("Overwrite", "T");
-        DavHttp.Resp r = DavHttp.request("MOVE", url(fromRemotePath), h, authHeader, null, 0, null);
+        DavHttp.Resp r = send("MOVE", fromRemotePath, h, null, 0);
         if (!DavHttp.isSuccess(r.code)) {
             throw new IOException("移动失败：" + DavHttp.describe(r.code, r.reason));
         }
@@ -138,17 +503,13 @@ public final class WebDavClient {
      */
     public int probe() throws IOException {
         String target = baseUrl.isEmpty() ? url("/") : baseUrl;
-        DavHttp.Resp r = DavHttp.request("OPTIONS", target, null, authHeader, null, 0, null);
+        DavHttp.Resp r = send("OPTIONS", target, null, null, 0);
         if (r.code == 405 || r.code == 501) {
             Map<String, String> h = new HashMap<>();
             h.put("Depth", "0");
-            r = DavHttp.request("PROPFIND", target, h, authHeader, null, 0, null);
+            r = send("PROPFIND", target, h, xmlBody(PROPFIND_BODY), MAX_BODY);
         }
         if (!DavHttp.isSuccess(r.code) && r.code != 207) {
-            String dav = r.header("WWW-Authenticate");
-            if (dav != null && dav.toLowerCase().contains("digest")) {
-                throw new IOException("服务器要求 Digest 认证，当前只支持 Basic");
-            }
             throw new IOException(DavHttp.describe(r.code, r.reason)
                     + (r.snippet.isEmpty() ? "" : " · " + r.snippet));
         }
@@ -183,6 +544,27 @@ public final class WebDavClient {
                     + "<d:resourcetype/><d:getcontentlength/><d:getlastmodified/>"
                     + "</d:prop></d:propfind>";
 
+    /** 把一段 XML 包成可重开的请求体（PROPFIND 用）。 */
+    private static Body xmlBody(final String xml) {
+        final byte[] b = xml.getBytes(StandardCharsets.UTF_8);
+        return new Body() {
+            @Override
+            public InputStream open() {
+                return new ByteArrayInputStream(b);
+            }
+
+            @Override
+            public long length() {
+                return b.length;
+            }
+
+            @Override
+            public String mime() {
+                return "application/xml; charset=utf-8";
+            }
+        };
+    }
+
     /**
      * 递归列出 dirPath 下的所有文件（Depth:1 逐层 BFS，不依赖 Depth:infinity，
      * 因为不少 WebDAV 服务器禁用了 infinity）。
@@ -200,10 +582,7 @@ public final class WebDavClient {
             }
             Map<String, String> h = new HashMap<>();
             h.put("Depth", "1");
-            byte[] body = PROPFIND_BODY.getBytes(StandardCharsets.UTF_8);
-            DavHttp.Resp r = DavHttp.request("PROPFIND", url(dir), h, authHeader,
-                    new java.io.ByteArrayInputStream(body), body.length,
-                    "application/xml; charset=utf-8", MAX_BODY);
+            DavHttp.Resp r = send("PROPFIND", dir, h, xmlBody(PROPFIND_BODY), MAX_BODY);
             if (r.code != 207 && !DavHttp.isSuccess(r.code)) {
                 throw new IOException("列目录失败：" + DavHttp.describe(r.code, r.reason)
                         + " " + dir + (r.snippet.isEmpty() ? "" : " · " + r.snippet));
@@ -230,7 +609,10 @@ public final class WebDavClient {
 
     /** 下载一个远端文件，正文直接写进 out。返回写入字节数。 */
     public long download(String remotePath, java.io.OutputStream out) throws IOException {
-        return DavHttp.download(url(remotePath), null, authHeader, out);
+        ensureAuth();
+        Auth a = auth;
+        String target = url(remotePath);
+        return DavHttp.download(target, null, a == null ? null : a.header("GET", target), out);
     }
 
     private static boolean samePath(String a, String b) {

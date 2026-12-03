@@ -50,7 +50,9 @@ public final class SyncDown {
 
     public static Result run(Context ctx, SyncEngine.Callback cb, Ledger ledger) {
         Result r = new Result();
-        WebDavClient client = new WebDavClient(Prefs.url(ctx), Prefs.user(ctx), Prefs.pass(ctx));
+        Prefs.Conn conn = Prefs.current(ctx);
+        WebDavClient client = new WebDavClient(ctx, conn.url, conn.user, conn.pass,
+                conn.insecure);
         String root = Prefs.root(ctx);
 
         java.util.List<WebDavClient.Entry> all;

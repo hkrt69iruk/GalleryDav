@@ -5,6 +5,7 @@ import android.text.TextUtils;
 
 import com.muort.gallerydav.Prefs;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.util.Calendar;
 import java.util.Locale;
@@ -43,13 +44,16 @@ public final class SyncEngine {
 
     public static Result run(Context context, Callback cb) {
         Result r = new Result();
-        if (!Prefs.configured(context)) {
+
+        // 只认「当前连接」：切换后本轮读到的就是新连接，不会混用两条线路
+        Prefs.Conn conn = Prefs.current(context);
+        if (!conn.configured()) {
             r.message = "未配置 WebDAV 地址";
             return r;
         }
-
-        final WebDavClient client = new WebDavClient(Prefs.url(context), Prefs.user(context), Prefs.pass(context));
-        final Ledger ledger = new Ledger(context);
+        final WebDavClient client = new WebDavClient(context, conn.url, conn.user, conn.pass,
+                conn.insecure);
+        final Ledger ledger = new Ledger(context, Prefs.ledgerName(conn.id));
 
         final Run st = new Run(context, client, Prefs.root(context), ledger, cb, r);
         st.snap = ledger.snapshot();
@@ -193,12 +197,29 @@ public final class SyncEngine {
                 if (!client.ensureDirs(remoteDir)) {
                     throw new IllegalStateException("无法创建远端目录 " + remoteDir);
                 }
-                try (InputStream in = ctx.getContentResolver().openInputStream(item.uri())) {
-                    if (in == null) {
-                        throw new IllegalStateException("无法读取本地文件");
+                final android.net.Uri uri = item.uri();
+                final long size = item.size;
+                final String mime = item.mime;
+                client.put(remotePath, new WebDavClient.Body() {
+                    @Override
+                    public InputStream open() throws IOException {
+                        InputStream in = ctx.getContentResolver().openInputStream(uri);
+                        if (in == null) {
+                            throw new IOException("无法读取本地文件");
+                        }
+                        return in;
                     }
-                    client.put(remotePath, in, item.size, item.mime);
-                }
+
+                    @Override
+                    public long length() {
+                        return size;
+                    }
+
+                    @Override
+                    public String mime() {
+                        return mime;
+                    }
+                });
                 ledger.markOk(item.id, item.size, item.dateModified, remotePath);
                 r.uploaded++;
             } catch (Throwable t) {
@@ -229,7 +250,8 @@ public final class SyncEngine {
     /** 只发一次「连通性 + 认证」探针，用于设置页自检。 */
     public static String probe(Context context) {
         try {
-            WebDavClient client = new WebDavClient(Prefs.url(context), Prefs.user(context), Prefs.pass(context));
+            WebDavClient client = new WebDavClient(context, Prefs.url(context),
+                    Prefs.user(context), Prefs.pass(context), Prefs.insecureTls(context));
             int code = client.probe();
             if (code == 200 || code == 207) {
                 return "连接成功（HTTP " + code + "）";
