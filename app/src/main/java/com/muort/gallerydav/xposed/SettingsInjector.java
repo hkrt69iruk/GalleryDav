@@ -12,7 +12,10 @@ import android.util.AttributeSet;
 import android.util.DisplayMetrics;
 import com.muort.gallerydav.sync.Lg;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
@@ -123,6 +126,15 @@ final class SettingsInjector {
 
     /** 「同步模式」二次确认的时间窗。 */
     private static volatile long lastModeHint;
+
+    /** 只有这 6 个开关行才震，避免行复用后把震动带到地址、账号这些普通项上。 */
+    private static final String[] HAPTIC_TITLES = {
+            "同步模式", "下载云端新增", "仅 Wi-Fi 上传",
+            "仅充电时后台同步", "包含视频", "自动同步"
+    };
+    private static final Object HAPTIC_LOCK = new Object();
+    /** 列表层震动挂过的设置页实例（换了页面就重挂）。 */
+    private static volatile java.lang.ref.WeakReference<Context> hapticHost;
 
     /** 「上次上传」/「上次下载」两行，配合同步线程做实时刷新。 */
     private static volatile Object statusPref;
@@ -693,6 +705,242 @@ final class SettingsInjector {
         }
     }
 
+    /**
+     * 给注入的开关行补系统触感反馈。
+     *
+     * 相册原生开关（COUISwitch）点击时会自己震一下，我们运行时反射造出来的行拿不到
+     * 相册那套 COUI 触感封装，所以一直是死的。这里挂 Preference.setOnBindViewHolderListener，
+     * 在每次 RecyclerView 绑定时拿到行容器，给它加一个「不消费事件」的 OnTouchListener：
+     * 手指抬起且没有明显滑动时调 performHapticFeedback，事件本身继续往下传给开关，
+     * 点击逻辑和按压态都不受影响。
+     *
+     * 拿不到 setOnBindViewHolderListener（极老版本）时静默跳过，只失去震动，功能不变。
+     */
+    private static void hapticOnRow(final Context ctx, final Object pref) {
+        if (pref == null) {
+            return;
+        }
+        // 列表层挂载：COUI 的开关没有 setOnBindViewHolderListener，靠 RecyclerView 的
+        // attach 回调覆盖，滚动出来的行也能生效。
+        ensureListHaptic(ctx);
+        try {
+            Method setter = findMethod(pref.getClass(), "setOnBindViewHolderListener", 1);
+            if (setter == null) {
+                // COUI 的开关类没有这个接口，震动由 ensureListHaptic 的列表层兜住
+                Lg.w(GalleryDavEntry.TAG, "无 setOnBindViewHolderListener，走列表层震动");
+                return;
+            }
+            Class<?> itf = setter.getParameterTypes()[0];
+            Object listener = Proxy.newProxyInstance(itf.getClassLoader(), new Class<?>[]{itf},
+                    (proxy, method, args) -> {
+                        // onBindViewHolder(holder, disabled) / onPostBindViewHolder(holder)
+                        if (args != null && args.length > 0 && args[0] != null) {
+                            try {
+                                Object holder = args[0];
+                                java.lang.reflect.Field f = findField(holder.getClass(), "itemView");
+                                View row = f == null ? null : (View) f.get(holder);
+                                if (row != null) {
+                                    attachTapHaptic(row);
+                                }
+                            } catch (Throwable t) {
+                                Lg.e(GalleryDavEntry.TAG, "开关行震动挂载失败", t);
+                            }
+                        }
+                        return null;
+                    });
+            setter.invoke(pref, listener);
+        } catch (Throwable t) {
+            Lg.e(GalleryDavEntry.TAG, "设置开关震动失败", t);
+        }
+    }
+
+    /**
+     * 列表层挂载：从 Activity 的 DecorView 里找到设置页的 RecyclerView，
+     * 给已存在的每一行和之后 attach 上来的每一行都挂 OnTouchListener。
+     * 拿到 COUI 的开关类没有 androidx 绑定回调时靠这条生效。
+     */
+    private static void ensureListHaptic(final Context ctx) {
+        if (ctx == null) {
+            return;
+        }
+        synchronized (HAPTIC_LOCK) {
+            if (hapticHost != null && hapticHost.get() != ctx) {
+                hapticHost = null;   // 换了新的设置页实例，重新挂
+            }
+            if (hapticHost != null) {
+                return;
+            }
+            hapticHost = new java.lang.ref.WeakReference<>(ctx);
+        }
+        new Handler(Looper.getMainLooper()).postDelayed(() -> bindListHaptic(ctx, 0), 300L);
+    }
+
+    private static void bindListHaptic(final Context ctx, int attempt) {
+        try {
+            if (!(ctx instanceof android.app.Activity)) {
+                Lg.w(GalleryDavEntry.TAG, "列表层震动：ctx 不是 Activity");
+                return;
+            }
+            View root = ((android.app.Activity) ctx).getWindow().getDecorView();
+            ViewGroup rv = findRecycler(root, 0);
+            if (rv == null) {
+                if (attempt < 8) {
+                    new Handler(Looper.getMainLooper()).postDelayed(
+                            () -> bindListHaptic(ctx, attempt + 1), 300L);
+                } else {
+                    Lg.w(GalleryDavEntry.TAG, "列表层震动：没找到 RecyclerView");
+                }
+                return;
+            }
+            for (int i = 0; i < rv.getChildCount(); i++) {
+                attachTapHaptic(rv.getChildAt(i));
+            }
+            Method add = findMethod(rv.getClass(), "addOnChildAttachStateChangeListener", 1);
+            if (add != null) {
+                Class<?> itf = add.getParameterTypes()[0];
+                add.invoke(rv, Proxy.newProxyInstance(itf.getClassLoader(), new Class<?>[]{itf},
+                        (proxy, method, args) -> {
+                            if (method.getName().startsWith("onChildAttached")
+                                    && args != null && args.length > 0 && args[0] instanceof View) {
+                                attachTapHaptic((View) args[0]);
+                            }
+                            return null;
+                        }));
+            }
+            Lg.i(GalleryDavEntry.TAG, "列表层震动已挂载，当前行数 " + rv.getChildCount());
+        } catch (Throwable t) {
+            Lg.e(GalleryDavEntry.TAG, "列表层震动失败", t);
+        }
+    }
+
+    /** 递归找 RecyclerView（不直接引用 androidx 类，靠类名判断）。 */
+    private static ViewGroup findRecycler(View v, int depth) {
+        if (v == null || depth > 32) {
+            return null;
+        }
+        if (v.getClass().getName().endsWith("RecyclerView") && v instanceof ViewGroup) {
+            return (ViewGroup) v;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                ViewGroup r = findRecycler(g.getChildAt(i), depth + 1);
+                if (r != null) {
+                    return r;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 行容器上加一次性感反馈：抬起且未滑动才震，滚动列表时不会乱震。 */
+    private static void attachTapHaptic(final View row) {
+        if (row == null) {
+            return;
+        }
+        final float[] down = new float[2];
+        final int slop = ViewConfiguration.get(row.getContext()).getScaledTouchSlop();
+        row.setOnTouchListener((v, e) -> {
+            try {
+                int action = e.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    down[0] = e.getX();
+                    down[1] = e.getY();
+                } else if (action == MotionEvent.ACTION_UP) {
+                    float dx = e.getX() - down[0];
+                    float dy = e.getY() - down[1];
+                    if (dx * dx + dy * dy <= (float) slop * slop && isHapticRow(v)) {
+                        tap(v);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            // false = 不消费，事件继续传给子 View（开关自己处理点击）
+            return false;
+        });
+    }
+
+    /** 这一行是不是我们的 6 个开关（按标题文本判断，兼容行复用）。 */
+    private static boolean isHapticRow(View row) {
+        if (row == null) {
+            return false;
+        }
+        TextView t = findTitleText(row, 0);
+        if (t == null || t.getText() == null) {
+            return false;
+        }
+        String s = t.getText().toString().trim();
+        for (String each : HAPTIC_TITLES) {
+            if (each.equals(s)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 行里第一个非空文本就是标题（COUI 的行是标题在上、说明在下）。 */
+    private static TextView findTitleText(View v, int depth) {
+        if (v == null || depth > 8) {
+            return null;
+        }
+        if (v instanceof TextView) {
+            CharSequence cs = ((TextView) v).getText();
+            if (cs != null && cs.toString().trim().length() > 0) {
+                return (TextView) v;
+            }
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                TextView t = findTitleText(g.getChildAt(i), depth + 1);
+                if (t != null) {
+                    return t;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 一次轻触震动，跟相册原生开关同一档（CONTEXT_CLICK）。 */
+    private static void tap(View v) {
+        try {
+            v.setHapticFeedbackEnabled(true);
+            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static Method findMethod(Class<?> c, String name, int argCount) {
+        while (c != null) {
+            try {
+                for (Method m : c.getDeclaredMethods()) {
+                    if (m.getName().equals(name) && m.getParameterTypes().length == argCount) {
+                        m.setAccessible(true);
+                        return m;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            c = c.getSuperclass();
+        }
+        return null;
+    }
+
+    private static java.lang.reflect.Field findField(Class<?> c, String name) {
+        while (c != null) {
+            try {
+                java.lang.reflect.Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f;
+            } catch (NoSuchFieldException ignored) {
+                c = c.getSuperclass();
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
     private interface BoolAction {
         /** 返回 true 表示接受这次切换（开关自行翻转），false 保持原状。 */
         boolean onToggle(boolean next);
@@ -703,6 +951,8 @@ final class SettingsInjector {
         if (pref == null) {
             return;
         }
+        // 相册原生开关点一下会震；我们反射造出来的行没有那套 COUI 触感封装，这里补上。
+        hapticOnRow(ctx, pref);
         if (isSwitchRow(pref)) {
             checked(pref, initial);
             Object listener = newSwitchListener(ctx, action);
