@@ -2,6 +2,8 @@ package com.muort.gallerydav.xposed;
 
 import android.app.Dialog;
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
@@ -20,6 +22,7 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -1702,67 +1705,126 @@ final class SettingsInjector {
         root.setBackgroundColor(bgColor);
         root.setPadding(0, statusBarHeight(ctx), 0, 0);
 
-        // 顶栏：返回 + 标题
+        // 顶栏：白圆返回按钮 + 标题，跟「相册云服务」二级页同一套尺寸
         LinearLayout bar = new LinearLayout(ctx);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(ctx, 8), 0, dp(ctx, 16), 0);
+        bar.setPadding(dp(ctx, 12), 0, dp(ctx, 16), 0);
         LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, 56));
+
+        FrameLayout backBox = new FrameLayout(ctx);
+        GradientDrawable backCircle = new GradientDrawable();
+        backCircle.setColor(0xFFFFFFFF);
+        backCircle.setCornerRadius(dp(ctx, 20));
+        backBox.setBackground(backCircle);
         BackArrow back = new BackArrow(ctx, textColor);
-        LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(dp(ctx, 40), dp(ctx, 40));
-        bar.addView(back, backLp);
+        backBox.addView(back, new FrameLayout.LayoutParams(dp(ctx, 18), dp(ctx, 18), Gravity.CENTER));
+        bar.addView(backBox, new LinearLayout.LayoutParams(dp(ctx, 40), dp(ctx, 40)));
+
         TextView title = new TextView(ctx);
         title.setText("云提供商");
-        title.setTextSize(18f);
+        title.setTextSize(20f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(textColor);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        titleLp.leftMargin = dp(ctx, 6);
+        titleLp.leftMargin = dp(ctx, 12);
         bar.addView(title, titleLp);
         root.addView(bar, barLp);
 
         // 列表区
         LinearLayout list = new LinearLayout(ctx);
         list.setOrientation(LinearLayout.VERTICAL);
-        list.setPadding(dp(ctx, 16), dp(ctx, 8), dp(ctx, 16), dp(ctx, 16));
+        list.setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 12), dp(ctx, 16));
         root.addView(list, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // 一行 WebDAV（点击进配置）
         LinearLayout card = new LinearLayout(ctx);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(ctx, 16), dp(ctx, 14), dp(ctx, 16), dp(ctx, 14));
+        card.setPadding(dp(ctx, 20), dp(ctx, 20), dp(ctx, 20), 0);
         GradientDrawable cardBg = new GradientDrawable();
         cardBg.setColor(cardColor);
-        cardBg.setCornerRadius(dp(ctx, 12));
+        cardBg.setCornerRadius(dp(ctx, 20));
         card.setBackground(cardBg);
 
+        CloudIcon icon = new CloudIcon(ctx);
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(ctx, 64), dp(ctx, 64));
+        iconLp.gravity = Gravity.CENTER_HORIZONTAL;
+        card.addView(icon, iconLp);
+
         TextView name = new TextView(ctx);
-        name.setText("WebDAV");
-        name.setTextSize(16f);
+        name.setText("WebDAV/云盘");
+        name.setTextSize(17f);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
         name.setTextColor(textColor);
-        card.addView(name, matchWrap());
+        name.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams nameLp = matchWrap();
+        nameLp.topMargin = dp(ctx, 12);
+        nameLp.gravity = Gravity.CENTER_HORIZONTAL;
+        card.addView(name, nameLp);
+
+        TextView desc = new TextView(ctx);
+        desc.setText("连接你自己的 WebDAV/云盘，照片和视频同步到云端，随时取回本地");
+        desc.setTextSize(13f);
+        desc.setTextColor(subColor);
+        desc.setGravity(Gravity.CENTER);
+        desc.setLineSpacing(dp(ctx, 2), 1f);
+        LinearLayout.LayoutParams descLp = matchWrap();
+        descLp.topMargin = dp(ctx, 6);
+        descLp.leftMargin = dp(ctx, 6);
+        descLp.rightMargin = dp(ctx, 6);
+        card.addView(desc, descLp);
+
+        View divider = new View(ctx);
+        divider.setBackgroundColor(0x14000000);
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(ctx, 1) / 2));
+        divLp.topMargin = dp(ctx, 18);
+        card.addView(divider, divLp);
+
+        // 配置行（点击弹配置对话框）
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(ctx, 16), 0, dp(ctx, 16));
+
+        LinearLayout rowText = new LinearLayout(ctx);
+        rowText.setOrientation(LinearLayout.VERTICAL);
+        TextView rowTitle = new TextView(ctx);
+        rowTitle.setText("WebDAV 配置");
+        rowTitle.setTextSize(16f);
+        rowTitle.setTextColor(textColor);
+        rowText.addView(rowTitle, matchWrap());
 
         final TextView sub = new TextView(ctx);
         sub.setText(providerSummary(cfg));
         sub.setTextSize(13f);
         sub.setTextColor(subColor);
         LinearLayout.LayoutParams subLp = matchWrap();
-        subLp.topMargin = dp(ctx, 4);
-        card.addView(sub, subLp);
+        subLp.topMargin = dp(ctx, 3);
+        rowText.addView(sub, subLp);
+        row.addView(rowText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        card.setOnClickListener(v -> askWebDavConfig(ctx, cfg, () -> sub.setText(providerSummary(cfg))));
+        View chevron = new BackArrow(ctx, subColor);
+        chevron.setRotation(180f);
+        row.addView(chevron, new LinearLayout.LayoutParams(dp(ctx, 16), dp(ctx, 16)));
+        row.setOnClickListener(v -> askWebDavConfig(ctx, cfg, () -> sub.setText(providerSummary(cfg))));
+        card.addView(row, matchWrap());
         list.addView(card, matchWrap());
 
-        back.setOnClickListener(v -> dialog.dismiss());
+        backBox.setOnClickListener(v -> dialog.dismiss());
         dialog.setContentView(root);
 
         Window window = dialog.getWindow();
         if (window != null) {
             window.setBackgroundDrawable(new ColorDrawable(0x00000000));
             window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            // 铺满整屏（含状态栏区域），由 root 的 padding 补状态栏高度，标题才不会被顶太低
+            window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN);
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            window.setStatusBarColor(bgColor);
+            window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
             window.setLayout(WindowManager.LayoutParams.MATCH_PARENT,
                     WindowManager.LayoutParams.MATCH_PARENT);
         }
@@ -1948,6 +2010,33 @@ final class SettingsInjector {
         } catch (Throwable ignored) {
         }
         return fallback;
+    }
+
+    /** 「云提供商」页头部那张蓝色圆角小图（自绘云朵，不依赖相册资源）。 */
+    static final class CloudIcon extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR, new int[]{0xFF5B8DEF, 0xFF9BC7FF});
+
+        CloudIcon(Context c) {
+            super(c);
+            bg.setCornerRadius(dp(c, 16));
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            int h = getHeight();
+            bg.setBounds(0, 0, w, h);
+            bg.draw(canvas);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0xFFFFFFFF);
+            float r = w * 0.15f;
+            canvas.drawCircle(w * 0.35f, h * 0.55f, r, paint);
+            canvas.drawCircle(w * 0.52f, h * 0.46f, r * 1.35f, paint);
+            canvas.drawCircle(w * 0.70f, h * 0.57f, r * 0.95f, paint);
+            canvas.drawRoundRect(w * 0.30f, h * 0.50f, w * 0.74f, h * 0.72f, r * 0.55f, r * 0.55f, paint);
+        }
     }
 
     /** 第二页顶栏的返回箭头（自绘，避免依赖相册资源）。 */
